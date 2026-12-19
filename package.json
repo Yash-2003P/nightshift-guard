@@ -1,0 +1,31 @@
+{
+  "name": "nightshift-guard",
+  "version": "1.0.0",
+  "description": "Crash-safe autonomous tech-debt, test & docs night crew built with Tirion & Omega",
+  "main": "index.js",
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "demo:crash": "node src/cli.mjs demo-crash",
+    "batch": "node src/cli.mjs run-batch",
+    "shift": "node src/cli.mjs shift",
+    "heal": "node src/cli.mjs heal",
+    "report": "node src/cli.mjs report"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Yash-2003P/nightshift-guard.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "Apache-2.0",
+  "bugs": {
+    "url": "https://github.com/Yash-2003P/nightshift-guard/issues"
+  },
+  "homepage": "https://github.com/Yash-2003P/nightshift-guard#readme",
+  "type": "module",
+  "dependencies": {
+    "@future-agi/omega-core": "^1.5.0",
+    "@future-agi/omega-memory": "^1.5.0",
+    "@future-agi/omega-sdk": "^1.5.0"
+  }
+}

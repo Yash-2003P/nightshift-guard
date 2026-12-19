@@ -1,0 +1,15 @@
+node_modules/
+.venv/
+models/
+.env
+.env.*
+!.env.example
+.omega/
+.tirion/
+state/
+worktrees/
+artifacts/
+dataset/
+coverage/
+*.tmp
+runs/*.pid

@@ -1,0 +1,15 @@
+{
+  "matraPadTop": 18,
+  "matraPadBottom": 12,
+  "minInkConservation": 0.995,
+  "devanagariRatioAccept": 0.9,
+  "devanagariRatioReject": 0.1,
+  "maxAgreeEditDistance": 0.05,
+  "hardCaseEditDistance": 0.15,
+  "maxLengthRatioSpread": 0.6,
+  "maxFilesPerFix": 4,
+  "maxChangedLines": 180,
+  "maxHealAttempts": 2,
+  "forbiddenPaths": [".github/", "LICENSE", ".env", "package-lock.json"],
+  "forbiddenDiffPatterns": ["\\.skip\\(", "\\.only\\(", "NOSONAR", "eslint-disable"]
+}
