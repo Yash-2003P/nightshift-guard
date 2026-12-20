@@ -16,7 +16,7 @@ const SFT_SYSTEM = "You are a conservative OCR cleaner for printed Devanagari. N
 /** Map a page hash to its deterministic split: 70% train, 15% val, 15% test. */
 export function splitForPage(pageHash) {
   const digest = createHash("sha256").update(String(pageHash ?? "")).digest("hex");
-  const bucket = parseInt(digest.slice(0, 8), 16) % 100;
+  const bucket = Number.parseInt(digest.slice(0, 8), 16) % 100;
   if (bucket < TRAIN_UNTIL) return SPLITS.TRAIN;
   if (bucket < VAL_UNTIL) return SPLITS.VAL;
   return SPLITS.TEST;

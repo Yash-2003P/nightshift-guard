@@ -4,6 +4,7 @@
  * isolated branch `nightshift/heal-<id>`; transient exit code 75 is retried up to 2 times.
  */
 import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 
 import {
@@ -16,6 +17,9 @@ import {
 
 export const HEAL_TRANSIENT_EXIT = 75;
 export const MAX_TRANSIENT_RETRIES = 2;
+
+/** Fixed absolute git path so the healer never relies on a PATH lookup. */
+const GIT_BIN = existsSync("/usr/bin/git") ? "/usr/bin/git" : "/bin/git";
 
 /** The exact headless tirion flags the healer is allowed to use. */
 export const TIRION_FLAGS = [
@@ -54,7 +58,7 @@ export function createHealProfile({ command = process.env.TIRION_BIN ?? "tirion"
 export const createHealSandbox = (root) => new LocalSandbox({ mode: "local", root, inheritEnv: false });
 
 export function ensureBranch(repoRoot, branch) {
-  const out = spawnSync("git", ["checkout", "-b", branch], { cwd: repoRoot, encoding: "utf8" });
+  const out = spawnSync(GIT_BIN, ["checkout", "-B", branch], { cwd: repoRoot, encoding: "utf8" });
   return { created: out.status === 0, detail: String(out.stdout ?? out.stderr ?? "").trim() };
 }
 

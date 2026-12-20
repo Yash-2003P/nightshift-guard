@@ -92,7 +92,7 @@ export function refereeResults(results, policy = {}) {
 
   return {
     decision,
-    reasonCodes: [...reasonCodes].sort(),
+    reasonCodes: [...reasonCodes].sort((a, b) => a.localeCompare(b)),
     consensus,
     metrics: {
       engines: results.length,

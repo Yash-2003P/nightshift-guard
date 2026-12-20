@@ -45,7 +45,7 @@ function acquireLock(runsDir) {
   mkdirSync(runsDir, { recursive: true });
   const file = join(runsDir, "shift.lock");
   if (existsSync(file)) {
-    const pid = parseInt(readFileSync(file, "utf8"), 10);
+    const pid = Number.parseInt(readFileSync(file, "utf8"), 10);
     if (pid > 0 && pidAlive(pid)) return null;
     unlinkSync(file);
   }
