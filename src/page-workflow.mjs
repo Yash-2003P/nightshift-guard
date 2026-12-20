@@ -1,8 +1,9 @@
 /**
- * Per-page workflow: intake -> probe -> shift-lead agent -> adjudicate. An atomic checkpoint keyed
- * by pageHash is written on every `workflow.checkpointed` event, so a SIGKILL'd run resumes without
- * repeating completed steps (the Pull-the-Plug proof). The tool journal is off by default so a tool
- * that never finished (the hang-probe) re-runs on resume while finished steps never repeat.
+ * Per-page workflow: input -> intake -> preprocess_probe -> shift_lead -> ocr_engines -> referee
+ * -> decision_router -> clean -> output. An atomic checkpoint keyed by pageHash is written on every
+ * `workflow.checkpointed` event, so a SIGKILL'd run resumes without repeating completed steps (the
+ * Pull-the-Plug proof). The shift-lead and decision-router agent replies are strictly validated and
+ * fall back safely (view -> "raw", action -> deterministic Referee decision) when invalid.
  */
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -21,10 +22,21 @@ import {
   toolStep
 } from "@future-agi/omega-core";
 
-import { shiftLeadSpec } from "./agents.mjs";
+import { createModelProvider, decisionRouterSpec, shiftLeadSpec } from "./agents.mjs";
+import { cleanLines } from "./cleaner.mjs";
+import { createEngines, runEnginesForPage } from "./engines.mjs";
+import { intakePage } from "./intake.mjs";
+import { medoidText, refereeResults } from "./referee.mjs";
+import { loadPolicy } from "./verifier.mjs";
 
 export const checkpointFile = (runsDir, pageHash) => join(runsDir, "checkpoints", `${pageHash}.json`);
 export const effectsFile = (runsDir) => join(runsDir, "effects.jsonl");
+
+/** The strict decision-router action vocabulary. */
+export const ROUTER_ACTIONS = ["ACCEPT", "SWITCH_VIEW", "ESCALATE_CHANDRA", "QUEUE_HARD_CASE", "REJECT"];
+
+/** Map a deterministic Referee decision to the fallback router action. */
+export const REFEE_DECISION_TO_ACTION = { accept: "ACCEPT", hard_case: "QUEUE_HARD_CASE", reject: "REJECT" };
 
 /** Save each checkpoint atomically (tmp + rename) so a kill mid-write leaves the previous one intact. */
 export function checkpointSaver(runsDir, pageHash) {
@@ -40,41 +52,116 @@ export function checkpointSaver(runsDir, pageHash) {
 
 export const readSavedCheckpoint = (runsDir, pageHash) => JSON.parse(readFileSync(checkpointFile(runsDir, pageHash), "utf8"));
 
-/** The deterministic tools around the shift-lead agent. `hangProbe` simulates a mid-superstep crash. */
-export function pageTools(runsDir, { hangProbe = false } = {}) {
+/** Extract the first JSON object embedded in an agent reply; null when there is none. */
+export function parseAgentJson(content) {
+  const match = String(content ?? "").match(/\{[\s\S]*\}/);
+  if (!match) return null;
+  try {
+    return JSON.parse(match[0]);
+  } catch {
+    return null;
+  }
+}
+
+/** Strict shift-lead validation: `view` must be raw|sauvola, otherwise fall back to "raw". */
+export function parseShiftLeadView(content) {
+  const parsed = parseAgentJson(content);
+  const view = parsed?.view;
+  return view === "raw" || view === "sauvola" ? view : "raw";
+}
+
+/** Strict decision-router validation; an invalid reply falls back to the deterministic Referee decision. */
+export function parseRouterAction(content, refereeDecision) {
+  const parsed = parseAgentJson(content);
+  const action = parsed?.action;
+  if (ROUTER_ACTIONS.includes(action)) return action;
+  return REFEE_DECISION_TO_ACTION[refereeDecision] ?? "QUEUE_HARD_CASE";
+}
+
+/**
+ * The deterministic tools around the agents. `engines`/`policy`/`memory`/`scriptMode` are captured in
+ * the closures; `hangProbe` simulates a mid-superstep crash for the Pull-the-Plug proof.
+ */
+export function pageTools(runsDir, { hangProbe = false, engines, policy = {}, memory, scriptMode = "hi-en" } = {}) {
   const effects = effectsFile(runsDir);
   const record = (name, fields) => appendFileSync(effects, `${JSON.stringify({ at: new Date().toISOString(), tool: name, ...fields })}\n`, "utf8");
   return [
     tool({
       name: "intake_tool",
-      description: "Hash the page and record the intake effect.",
+      description: "Hash the page, skip duplicates, audit the text layer and record the intake effect.",
       inputSchema: { pageHash: "string" },
       execute: ({ pageHash }) => {
         record("intake", { pageHash });
-        return { pageHash, duplicate: false };
+        const result = memory ? intakePage({ page: { pageHash }, memory, policy }) : { duplicate: false };
+        return { pageHash, duplicate: Boolean(result.duplicate), legacy_font_suspect: Boolean(result.legacy_font_suspect) };
       }
     }),
     tool({
-      name: "probe_tool",
-      description: "Probe the OCR engines for one page; can hang to simulate a crash mid-superstep.",
+      name: "preprocess_probe_tool",
+      description: "Probe preprocessing for one page; can hang to simulate a crash mid-superstep.",
       inputSchema: { pageHash: "string" },
       execute: async ({ pageHash }) => {
         record("probe", { pageHash });
         if (hangProbe) await new Promise(() => {});
-        return { pageHash, engines: ["indra", "surya", "chitrapathak"] };
+        return { pageHash, engines: ["indra", "surya", "chitrapathak"], inkConservation: 1 };
       }
     }),
     tool({
-      name: "adjudicate_tool",
-      description: "Combine the shift-lead view with the referee verdict.",
-      inputSchema: { view: "string" },
-      execute: ({ view }) => ({ view, adjudicated: true })
+      name: "ocr_engines_tool",
+      description: "Run the sequential engine sweep and validate the shift-lead view.",
+      inputSchema: { page: "object", shiftLead: "string" },
+      execute: async ({ page, shiftLead }) => {
+        const view = parseShiftLeadView(shiftLead);
+        const { results, disagreement } = await runEnginesForPage(engines, page ?? {});
+        return { results, disagreement, view };
+      }
+    }),
+    tool({
+      name: "referee_tool",
+      description: "Judge the engine results with the medoid consensus.",
+      inputSchema: { results: "array" },
+      execute: ({ results }) => {
+        const verdict = refereeResults(results ?? [], policy);
+        return {
+          decision: verdict.decision,
+          reasonCodes: verdict.reasonCodes,
+          consensus: verdict.consensus,
+          maxPairwiseDistance: verdict.metrics.maxPairwiseDistance,
+          metrics: verdict.metrics
+        };
+      }
+    }),
+    tool({
+      name: "clean_tool",
+      description: "Clean the consensus lines, pair DPO rejected variants and validate the router action.",
+      inputSchema: { pageHash: "string", results: "array", consensus: "string", decision: "string", reasonCodes: "array", routerOutput: "string" },
+      execute: ({ pageHash, results, consensus, decision, reasonCodes, routerOutput }) => {
+        const action = parseRouterAction(routerOutput, decision);
+        const scoring = (results ?? []).filter((result) => result.skipped !== true && String(result.text ?? "").trim().length > 0);
+        const engineLines = scoring.map((result) => ({
+          engine: result.engine,
+          lines: (result.lines ?? String(result.text ?? "").split("\n")).map((line) => String(line).trim()).filter(Boolean)
+        }));
+        const chosen = medoidText(engineLines.map((entry) => entry.lines.join("\n")))
+          .split("\n")
+          .map((line) => line.trim())
+          .filter(Boolean);
+        const lines = chosen.map((text, index) => {
+          const rejectedText = engineLines.map((entry) => entry.lines[index]).find((candidate) => candidate && candidate !== text);
+          return { text, rejectedText, imageRef: `crops/${pageHash}/line-${index}.png` };
+        });
+        const { kept, dropped } = cleanLines(
+          scoring.map((result) => ({ text: result.text ?? "", reasonCodes: decision === "accept" ? [] : reasonCodes ?? [] })),
+          { policy, scriptMode }
+        );
+        return { action, decision, reasonCodes: reasonCodes ?? [], lines, kept, dropped };
+      }
     })
   ];
 }
 
-export function pageWorkflowDefinition(model) {
-  const lead = shiftLeadSpec(model);
+/** The 9-step page workflow. Both agents are registered with their role providers. */
+export function pageWorkflowDefinition(shiftLeadModel, decisionRouterModel) {
   return defineWorkflow({
     id: "nightshift-page",
     name: "NightShift page workflow",
@@ -82,30 +169,88 @@ export function pageWorkflowDefinition(model) {
     steps: [
       inputStep(),
       toolStep("intake", "intake_tool", { arguments: { pageHash: "{{input.pageHash}}" } }),
-      toolStep("probe", "probe_tool", { arguments: { pageHash: "{{input.pageHash}}" } }),
-      agentStep("shift_lead", lead, {
-        input: "Intake and engine probe summary for page {{input.pageHash}}. Past failures are in runs/night-shift.log. Choose the raw or sauvola view and flag legacy fonts."
+      toolStep("preprocess_probe", "preprocess_probe_tool", { arguments: { pageHash: "{{input.pageHash}}" } }),
+      agentStep("shift_lead", shiftLeadSpec(shiftLeadModel), {
+        input:
+          "Intake and probe summary for page {{input.pageHash}} (duplicate: {{nodes.intake.content.duplicate}}). " +
+          "Choose the raw or sauvola view and flag legacy fonts. Answer in one line of JSON."
       }),
-      toolStep("adjudicate", "adjudicate_tool", { arguments: { view: "{{nodes.shift_lead.content}}" } }),
+      toolStep("ocr_engines", "ocr_engines_tool", { arguments: { page: "{{input}}", shiftLead: "{{nodes.shift_lead.content}}" } }),
+      toolStep("referee", "referee_tool", { arguments: { results: "{{nodes.ocr_engines.content.results}}" } }),
+      agentStep("decision_router", decisionRouterSpec(decisionRouterModel), {
+        input:
+          "Referee metrics for page {{input.pageHash}}: decision {{nodes.referee.content.decision}}, " +
+          "reason codes {{nodes.referee.content.reasonCodes}}, max pairwise distance {{nodes.referee.content.maxPairwiseDistance}}. " +
+          "Answer with one line of strict JSON."
+      }),
+      toolStep("clean", "clean_tool", {
+        arguments: {
+          pageHash: "{{input.pageHash}}",
+          results: "{{nodes.ocr_engines.content.results}}",
+          consensus: "{{nodes.referee.content.consensus}}",
+          decision: "{{nodes.referee.content.decision}}",
+          reasonCodes: "{{nodes.referee.content.reasonCodes}}",
+          routerOutput: "{{nodes.decision_router.content}}"
+        }
+      }),
       outputStep("final", {
-        input: { pageHash: "{{input.pageHash}}", adjudicated: "{{nodes.adjudicate.content.adjudicated}}", view: "{{nodes.adjudicate.content.view}}" }
+        input: {
+          pageHash: "{{input.pageHash}}",
+          view: "{{nodes.ocr_engines.content.view}}",
+          decision: "{{nodes.clean.content.decision}}",
+          reasonCodes: "{{nodes.clean.content.reasonCodes}}",
+          action: "{{nodes.clean.content.action}}",
+          lines: "{{nodes.clean.content.lines}}",
+          kept: "{{nodes.clean.content.kept}}",
+          dropped: "{{nodes.clean.content.dropped}}"
+        }
       })
     ]
   });
 }
 
-export function createPageRunner({ runsDir, pageHash, model = new EchoModelProvider(), hangProbe = false, journal = false } = {}) {
+function createPageModels(live) {
+  const shiftLeadModel = live ? createModelProvider(process.env, "shiftLead") : new EchoModelProvider();
+  const decisionRouterModel = live ? createModelProvider(process.env, "decisionRouter") : new EchoModelProvider();
+  return { shiftLeadModel, decisionRouterModel };
+}
+
+export function createPageRunner({
+  runsDir,
+  pageHash,
+  live = false,
+  hangProbe = false,
+  journal = false,
+  engines,
+  policy,
+  memory,
+  scriptMode
+} = {}) {
+  const resolvedPolicy = policy ?? loadPolicy();
+  const resolvedEngines = engines ?? createEngines();
+  const resolvedScriptMode = scriptMode ?? resolvedPolicy.scriptMode ?? "hi-en";
+  const { shiftLeadModel, decisionRouterModel } = createPageModels(live);
   const tools = new ToolRegistry();
-  for (const definition of pageTools(runsDir, { hangProbe })) tools.register(definition);
-  const runtime = new OmegaRuntime({ tools, providers: new ProviderRegistry().register(model) });
-  return new AgentWorkflowRunner({ runtime, agents: [shiftLeadSpec(model)], journal, onEvent: checkpointSaver(runsDir, pageHash) });
+  for (const definition of pageTools(runsDir, { hangProbe, engines: resolvedEngines, policy: resolvedPolicy, memory, scriptMode: resolvedScriptMode })) {
+    tools.register(definition);
+  }
+  const providers = new ProviderRegistry();
+  providers.register(shiftLeadModel).register(decisionRouterModel);
+  const runtime = new OmegaRuntime({ tools, providers });
+  const workflow = pageWorkflowDefinition(shiftLeadModel, decisionRouterModel);
+  const runner = new AgentWorkflowRunner({
+    runtime,
+    agents: [shiftLeadSpec(shiftLeadModel), decisionRouterSpec(decisionRouterModel)],
+    journal,
+    onEvent: checkpointSaver(runsDir, pageHash)
+  });
+  return { runner, workflow };
 }
 
 /** Run the page workflow, or resume it from the atomic checkpoint when one exists for the pageHash. */
-export async function runOrResumePage({ page, runsDir, model = new EchoModelProvider(), hangProbe = false, journal = false } = {}) {
+export async function runOrResumePage({ page, runsDir, live = false, hangProbe = false, journal = false, engines, policy, memory, scriptMode } = {}) {
   const pageHash = page.pageHash;
-  const workflow = pageWorkflowDefinition(model);
-  const runner = createPageRunner({ runsDir, pageHash, model, hangProbe, journal });
+  const { runner, workflow } = createPageRunner({ runsDir, pageHash, live, hangProbe, journal, engines, policy, memory, scriptMode });
   const file = checkpointFile(runsDir, pageHash);
   if (existsSync(file)) {
     const { checkpoint } = readSavedCheckpoint(runsDir, pageHash);
@@ -115,9 +260,8 @@ export async function runOrResumePage({ page, runsDir, model = new EchoModelProv
 }
 
 /** Resume a killed run from the checkpoint on disk; completed steps are not repeated. */
-export function resumePageFromDisk({ pageHash, runsDir, model = new EchoModelProvider(), journal = false } = {}) {
+export function resumePageFromDisk({ pageHash, runsDir, live = false, journal = false, engines, policy, memory, scriptMode } = {}) {
   const { checkpoint } = readSavedCheckpoint(runsDir, pageHash);
-  const workflow = pageWorkflowDefinition(model);
-  const runner = createPageRunner({ runsDir, pageHash, model, journal });
+  const { runner, workflow } = createPageRunner({ runsDir, pageHash, live, journal, engines, policy, memory, scriptMode });
   return runner.resume(workflow.workflow, { input: checkpoint.state.input }, { checkpoint });
 }

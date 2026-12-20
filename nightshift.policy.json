@@ -7,9 +7,12 @@
   "maxAgreeEditDistance": 0.05,
   "hardCaseEditDistance": 0.15,
   "maxLengthRatioSpread": 0.6,
+  "scriptMode": "hi-en",
+  "graphemeCerTolerance": 0.01,
+  "layoutF1Tolerance": 0.01,
   "maxFilesPerFix": 4,
   "maxChangedLines": 180,
   "maxHealAttempts": 2,
-  "forbiddenPaths": [".github/", "LICENSE", ".env", "package-lock.json"],
+  "forbiddenPaths": [".github/", "LICENSE", ".env", "package-lock.json", "nightshift.policy.json", "POLICIES.md", "AGENTS.md", ".sonarcloud.properties", "src/verifier.mjs", "src/agents.mjs", "src/heal-workflow.mjs"],
   "forbiddenDiffPatterns": ["\\.skip\\(", "\\.only\\(", "NOSONAR", "eslint-disable"]
 }

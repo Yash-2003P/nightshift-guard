@@ -9,7 +9,8 @@
     "batch": "node src/cli.mjs run-batch",
     "shift": "node src/cli.mjs shift",
     "heal": "node src/cli.mjs heal",
-    "report": "node src/cli.mjs report"
+    "report": "node src/cli.mjs report",
+    "import-results": "node src/cli.mjs import-results"
   },
   "repository": {
     "type": "git",

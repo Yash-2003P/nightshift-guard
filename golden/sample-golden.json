@@ -1,0 +1,23 @@
+{
+  "description": "Small reference items for the golden graphemeCer / layoutF1 gates. Each item is self-consistent: computeGraphemeCer(referenceText, referenceText) = 0 and computeLayoutF1(referenceBoxes, referenceBoxes) = 1.",
+  "items": [
+    {
+      "id": "devanagari-single-line",
+      "referenceText": "नमस्ते दुनिया",
+      "referenceBoxes": [{ "x": 10, "y": 20, "width": 200, "height": 40 }]
+    },
+    {
+      "id": "devanagari-fixture",
+      "referenceText": "राष्ट्रभक्ति गीत के कवि की रचना और संपादन पर टिप्पणी।",
+      "referenceBoxes": [
+        { "x": 12, "y": 24, "width": 320, "height": 44 },
+        { "x": 12, "y": 80, "width": 280, "height": 44 }
+      ]
+    },
+    {
+      "id": "mixed-script",
+      "referenceText": "पृष्ठ 12 पर तस्वीर",
+      "referenceBoxes": [{ "x": 8, "y": 16, "width": 240, "height": 38 }]
+    }
+  ]
+}

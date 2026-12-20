@@ -1,22 +1,30 @@
 # NightShift Morning Report
-Generated: 2026-12-19T15:54:36.884Z
+Generated: 2026-12-20T10:58:40.903Z
 
 ## Shift summary
-- Pages taken in: 1 (1 unique)
+- Pages taken in: 3 (3 unique)
 - Duplicate pages skipped: 0
-- Page checkpoints: 1; heal checkpoints: 0
+- Page checkpoints: 3; heal checkpoints: 0
 
 ## Crash (Pull-the-Plug) proof
-- Killed runs: 2; resumed runs: 2
+- Killed runs: 8; resumed runs: 7
 - Completed steps repeated after resume: 0
 
 ## Agent handoffs
-- no data
+- shift-lead -> referee-qa: accept; kept 2, dropped 0
+- shift-lead -> referee-qa: hard_case; kept 2, dropped 0
+- shift-lead -> referee-qa: accept; kept 2, dropped 0
+- shift-lead -> decision-router: accept; action ACCEPT
+- shift-lead -> decision-router: hard_case; action QUEUE_HARD_CASE
+- shift-lead -> decision-router: accept; action ACCEPT
+- shift-lead -> decision-router: accept; action ACCEPT
+- shift-lead -> decision-router: hard_case; action QUEUE_HARD_CASE
+- shift-lead -> decision-router: accept; action ACCEPT
 
 ## Healer status
 - Commits recorded: 0
 - Quarantined pages: 0
-- Memory: {"pages":0,"attempts":0,"quarantined":0,"omegaMemoryMirror":false}
+- Memory: no data
 
 ## Needs You
 - nothing needs you

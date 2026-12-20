@@ -1,16 +1,41 @@
 /**
  * OCR engine data plane: CPU-only and strictly sequential. `withLlamaServer` starts exactly one
  * llama-server at a time (a module-level gate serializes every lifecycle: spawn -> poll /health ->
- * run -> stop), and the mock engines make keyless runs and tests deterministic.
+ * run -> stop). Indra runs through an async `execFile` so SIGTERM cancels it cleanly. The mock
+ * engines make keyless runs and tests deterministic and emit one mild disagreement line for DPO
+ * testing without ever faking an `abstained`.
  */
-import { spawn, spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { execFile, spawn } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import { request } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const INDRA_RUNNER = join(HERE, "..", "scripts", "indra_runner.py");
+
+/**
+ * Resolve the Python interpreter path-independently: `INDRA_PYTHON` first, then a repo-local venv
+ * (`​.venv/bin/python` on POSIX, `​.venv/Scripts/python.exe` on Windows), then `python3`.
+ */
+export function resolvePythonBin() {
+  const fromEnv = process.env.INDRA_PYTHON;
+  if (fromEnv && existsSync(fromEnv)) return fromEnv;
+  const repoRoot = join(HERE, "..");
+  const candidates = [join(repoRoot, ".venv", "bin", "python"), join(repoRoot, ".venv", "Scripts", "python.exe"), "python3"];
+  return candidates.find((candidate) => candidate === "python3" || existsSync(candidate)) ?? "python3";
+}
+
+/** Sniff the real MIME type from the file extension so vision requests are not mislabeled. */
+export function mimeForPath(imagePath) {
+  const ext = String(imagePath ?? "").toLowerCase().split(".").pop();
+  if (ext === "jpg" || ext === "jpeg") return "image/jpeg";
+  if (ext === "webp") return "image/webp";
+  return "image/png";
+}
 
 let serverGate = Promise.resolve();
 
@@ -75,8 +100,11 @@ export function withLlamaServer(options, run) {
 
 const imagePrompt = (prompt) => prompt ?? "Transcribe this page. Preserve Devanagari matras exactly. Output only the text.";
 
+const MAX_TOKENS = 4096;
+
 async function llamaOcrRequest({ baseUrl, imagePath, prompt, model }) {
   const image = readFileSync(imagePath).toString("base64");
+  const mime = mimeForPath(imagePath);
   const body = {
     model: model ?? "ocr",
     messages: [
@@ -84,11 +112,11 @@ async function llamaOcrRequest({ baseUrl, imagePath, prompt, model }) {
         role: "user",
         content: [
           { type: "text", text: imagePrompt(prompt) },
-          { type: "image_url", image_url: { url: `data:image/png;base64,${image}` } }
+          { type: "image_url", image_url: { url: `data:${mime};base64,${image}` } }
         ]
       }
     ],
-    max_tokens: 2_048
+    max_tokens: MAX_TOKENS
   };
   const response = await fetch(`${baseUrl}/v1/chat/completions`, {
     method: "POST",
@@ -96,6 +124,36 @@ async function llamaOcrRequest({ baseUrl, imagePath, prompt, model }) {
     body: JSON.stringify(body)
   });
   if (!response.ok) throw new Error(`llama-server inference failed: HTTP ${response.status}`);
+  const json = await response.json();
+  return json.choices?.[0]?.message?.content ?? "";
+}
+
+/** OpenAI-compatible Modal endpoint (`vllm serve` behind `modal.web_server`); Bearer-key auth. */
+async function modalOcrRequest({ imagePath, prompt, model }) {
+  const baseUrl = process.env.MODAL_OCR_URL;
+  if (!baseUrl) throw new Error("MODAL_OCR_URL is not set for the modal backend");
+  const image = readFileSync(imagePath).toString("base64");
+  const mime = mimeForPath(imagePath);
+  const url = baseUrl.endsWith("/chat/completions") ? baseUrl : `${baseUrl.replace(/\/$/, "")}/v1/chat/completions`;
+  const body = {
+    model: model ?? process.env.MODAL_OCR_MODEL ?? "ocr",
+    messages: [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: imagePrompt(prompt) },
+          { type: "image_url", image_url: { url: `data:${mime};base64,${image}` } }
+        ]
+      }
+    ],
+    max_tokens: MAX_TOKENS
+  };
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${process.env.MODAL_OCR_KEY ?? ""}` },
+    body: JSON.stringify(body)
+  });
+  if (!response.ok) throw new Error(`modal inference failed: HTTP ${response.status}`);
   const json = await response.json();
   return json.choices?.[0]?.message?.content ?? "";
 }
@@ -118,18 +176,29 @@ const llamaArgs = ({ model, mmproj, port, threads = 4, extraArgs = [] }) => [
   ...extraArgs
 ];
 
-/** Indra OCR 1.2/1.3 (ONNX CPU) via scripts/indra_runner.py; never the tiny model for Hindi. */
-export function runIndraOcr(page, { pythonBin = "python3", threads = 4 } = {}) {
-  const run = spawnSync(pythonBin, [INDRA_RUNNER, page.imagePath ?? page.path ?? "", "--threads", String(threads)], {
-    encoding: "utf8",
-    timeout: 300_000
-  });
-  if (run.status !== 0) throw new Error(`indra_runner failed: ${run.stderr?.trim() || `exit ${run.status}`}`);
-  return { engine: "indra", ...JSON.parse(run.stdout) };
+/** Indra OCR 1.2/1.3 (ONNX CPU) via scripts/indra_runner.py; async execFile so SIGTERM cancels cleanly. */
+export async function runIndraOcr(page, { threads = 4 } = {}) {
+  const pythonBin = resolvePythonBin();
+  const imagePath = page.imagePath ?? page.path ?? "";
+  let stdout = "";
+  try {
+    const run = await execFileAsync(pythonBin, [INDRA_RUNNER, imagePath, "--threads", String(threads)], {
+      timeout: 300_000,
+      maxBuffer: 16 * 1024 * 1024
+    });
+    stdout = run.stdout;
+  } catch (error) {
+    throw new Error(`indra_runner failed: ${String(error.stderr ?? "").trim() || error.message}`);
+  }
+  return { engine: "indra", ...JSON.parse(stdout) };
 }
 
-const serverEngine = ({ model, mmproj, engine, extraArgs, readyTimeoutMs }) => async (page, options = {}) =>
-  withLlamaServer(
+/** Local GGUF server engine: a missing/unreadable GGUF returns `{ engine, skipped: true, text: "" }`. */
+const serverEngine = ({ engine, modelEnvKey, mmprojEnvKey, extraArgs = [], readyTimeoutMs }) => async (page, options = {}) => {
+  const model = process.env[modelEnvKey] ?? "";
+  const mmproj = process.env[mmprojEnvKey] ?? "";
+  if (!model || !existsSync(model)) return { engine, skipped: true, text: "" };
+  return withLlamaServer(
     {
       command: options.llamaBin ?? "llama-server",
       args: llamaArgs({ model, mmproj, port: options.port ?? 8_123, threads: options.threads, extraArgs }),
@@ -139,48 +208,53 @@ const serverEngine = ({ model, mmproj, engine, extraArgs, readyTimeoutMs }) => a
     },
     async ({ baseUrl }) => ({ engine, text: await llamaOcrRequest({ baseUrl, imagePath: page.imagePath ?? page.path, prompt: options.prompt }) })
   );
+};
 
-/** Surya OCR 2.5 GGUF; `--special --jinja` are mandatory for this model. */
-export const runSuryaOcr = serverEngine({ model: process.env.SURYA_GGUF_MODEL ?? "", mmproj: process.env.SURYA_MMPROJ ?? "", engine: "surya" });
+/** Modal server engine: hits the OpenAI-compatible endpoint; unconfigured (no URL) returns skipped. */
+const modalServerEngine = ({ engine, modelEnvKey }) => async (page, options = {}) => {
+  if (!process.env.MODAL_OCR_URL) return { engine, skipped: true, text: "" };
+  const model = process.env[modelEnvKey] ?? process.env.MODAL_OCR_MODEL ?? "";
+  const text = await modalOcrRequest({ imagePath: page.imagePath ?? page.path, prompt: options.prompt, model });
+  return { engine, text };
+};
 
-/** Chitrapathak-2 GGUF: the Indic book second opinion. */
-export const runChitrapathakOcr = serverEngine({
-  model: process.env.CHITRAPATHAK_GGUF_MODEL ?? "",
-  mmproj: process.env.CHITRAPATHAK_MMPROJ ?? "",
-  engine: "chitrapathak"
-});
-
-/** Chandra OCR 2 GGUF: heavy hard-case referee, only when the first three engines disagree. */
-export const runChandraReferee = serverEngine({
-  model: process.env.CHANDRA_GGUF_MODEL ?? "",
-  mmproj: process.env.CHANDRA_MMPROJ ?? "",
-  engine: "chandra",
-  extraArgs: ["--temp", "0"]
-});
-
-/** Patram 1.5 is an optional adapter stub: without an adapter it abstains (referee code "abstained"). */
+/** Patram 1.5 is an optional adapter: without one it is `skipped` (NEVER `abstained: true`). */
 export async function runPatramOptional(page, { adapter } = {}) {
-  if (typeof adapter !== "function") return { engine: "patram", abstained: true, text: "", reason: "adapter-not-configured" };
+  if (typeof adapter !== "function") return { engine: "patram", skipped: true, text: "" };
   const text = await adapter(page);
-  return typeof text === "string" && text.trim().length > 0 ? { engine: "patram", abstained: false, text } : { engine: "patram", abstained: true, text: "" };
+  return typeof text === "string" && text.trim().length > 0 ? { engine: "patram", text } : { engine: "patram", skipped: true, text: "" };
 }
 
 /**
- * Deterministic engines for keyless runs and `node --test`. Page records may carry `engineTexts`
- * (`{ indra, surya, chitrapathak, chandra }`) and `patramAbstains`; otherwise a fixed fixture is used.
+ * Deterministic engines for keyless runs and `node --test`. Each result carries a `lines` array.
+ * chitrapathak emits one mild disagreement line (टिप्पणी। -> टिप्पणियों।, grapheme distance ~0.057)
+ * for DPO testing; patram is `skipped`, never a fake `abstained`.
  */
 export const MOCK_FIXTURE = "राष्ट्रभक्ति गीत के कवि की रचना और संपादन पर टिप्पणी।";
+export const MOCK_DISAGREEMENT_FROM = "टिप्पणी।";
+export const MOCK_DISAGREEMENT_TO = "टिप्पणियों।";
+
+const mockBaseLines = (page, fixture) => {
+  const source = page.engineTexts?.indra ?? page.text ?? fixture;
+  return String(source)
+    .split("\n")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+};
+
+const applyMockDisagreement = (lines) =>
+  lines.map((line) => (line.includes(MOCK_DISAGREEMENT_FROM) ? line.replace(MOCK_DISAGREEMENT_FROM, MOCK_DISAGREEMENT_TO) : line));
 
 export function createMockEngines({ fixture = MOCK_FIXTURE } = {}) {
-  const result = (engine, page) => ({
-    engine,
-    text: page.engineTexts?.[engine] ?? page.text ?? fixture,
-    layoutF1: page.engineLayoutF1?.[engine] ?? 0.9
-  });
+  const result = (engine, page) => {
+    const base = mockBaseLines(page, fixture);
+    const lines = engine === "chitrapathak" ? applyMockDisagreement(base) : base;
+    return { engine, text: lines.join("\n"), lines, layoutF1: 0.9 };
+  };
   return {
     name: "mock",
     async runIndraOcr(page) {
-      return { ...result("indra", page), blocks: [], reading_order: [], lines: [], legacy_font_suspect: Boolean(page.legacy_font_suspect) };
+      return { ...result("indra", page), blocks: [], reading_order: [], legacy_font_suspect: Boolean(page.legacy_font_suspect) };
     },
     async runSuryaOcr(page) {
       return result("surya", page);
@@ -192,21 +266,40 @@ export function createMockEngines({ fixture = MOCK_FIXTURE } = {}) {
       return result("chandra", page);
     },
     async runPatramOptional(page) {
-      if (page.patramAbstains !== false) return { engine: "patram", abstained: true, text: "", reason: "mock-abstains" };
-      return { engine: "patram", abstained: false, text: page.text ?? fixture };
+      return { engine: "patram", skipped: true, text: "" };
     }
   };
 }
 
-/** Pick the engine set: `mock` (default, keyless) or `live` (real local engines, sequential). */
-export function createEngines({ mode = process.env.NIGHTSHIFT_MODE ?? "mock", options = {} } = {}) {
+/**
+ * Pick the engine set: `mock` (default, keyless) or `live`. In live mode `ENGINE_BACKEND=local`
+ * uses one-at-a-time llama-server; `ENGINE_BACKEND=modal` uses the OpenAI-compatible Modal endpoint.
+ */
+export function createEngines({
+  mode = process.env.NIGHTSHIFT_MODE ?? "mock",
+  backend = process.env.ENGINE_BACKEND ?? "local",
+  options = {}
+} = {}) {
   if (mode === "live") {
+    const server = backend === "modal" ? modalServerEngine : serverEngine;
+    const name = backend === "modal" ? "modal" : "live";
     return {
-      name: "live",
+      name,
       runIndraOcr: (page) => runIndraOcr(page, options),
-      runSuryaOcr: (page) => runSuryaOcr(page, options),
-      runChitrapathakOcr: (page) => runChitrapathakOcr(page, options),
-      runChandraReferee: (page) => runChandraReferee(page, options),
+      runSuryaOcr: server({ engine: "surya", modelEnvKey: "SURYA_GGUF_MODEL", mmprojEnvKey: "SURYA_MMPROJ", readyTimeoutMs: 60_000 }),
+      runChitrapathakOcr: server({
+        engine: "chitrapathak",
+        modelEnvKey: "CHITRAPATHAK_GGUF_MODEL",
+        mmprojEnvKey: "CHITRAPATHAK_MMPROJ",
+        readyTimeoutMs: 60_000
+      }),
+      runChandraReferee: server({
+        engine: "chandra",
+        modelEnvKey: "CHANDRA_GGUF_MODEL",
+        mmprojEnvKey: "CHANDRA_MMPROJ",
+        extraArgs: ["--temp", "0"],
+        readyTimeoutMs: 90_000
+      }),
       runPatramOptional: (page) => runPatramOptional(page, options)
     };
   }

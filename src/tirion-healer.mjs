@@ -5,6 +5,7 @@
  */
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 
 import {
@@ -18,8 +19,17 @@ import {
 export const HEAL_TRANSIENT_EXIT = 75;
 export const MAX_TRANSIENT_RETRIES = 2;
 
-/** Fixed absolute git path so the healer never relies on a PATH lookup. */
-const GIT_BIN = existsSync("/usr/bin/git") ? "/usr/bin/git" : "/bin/git";
+/** Path-independent git resolution: env override first, then fixed system candidates (no writable PATH trust). */
+const resolveGitBin = () =>
+  [process.env.GIT_BIN, "/usr/bin/git", "/bin/git", "/usr/local/bin/git"].find((candidate) => candidate && existsSync(candidate)) ?? "git";
+
+/** Path-independent tirion resolution: env override, then fixed system candidates. */
+const resolveTirionBin = () =>
+  [process.env.TIRION_BIN, join(homedir(), ".local", "bin", "tirion"), "/usr/local/bin/tirion", "/usr/bin/tirion"].find(
+    (candidate) => candidate && existsSync(candidate)
+  ) ?? "tirion";
+
+const GIT_BIN = resolveGitBin();
 
 /** The exact headless tirion flags the healer is allowed to use. */
 export const TIRION_FLAGS = [
@@ -44,7 +54,7 @@ export const TIRION_FLAGS = [
 
 export const branchName = (pageHash) => `nightshift/heal-${String(pageHash).slice(0, 8)}`;
 
-export function createHealProfile({ command = process.env.TIRION_BIN ?? "tirion", resultPath, timeoutMs = 200_000 } = {}) {
+export function createHealProfile({ command = resolveTirionBin(), resultPath, timeoutMs = 200_000 } = {}) {
   return createShellSubagentProfile({
     id: "tirion-healer",
     name: "Tirion healer",

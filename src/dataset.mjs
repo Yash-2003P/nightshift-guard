@@ -1,11 +1,12 @@
 /**
  * Dataset builder: deterministic train/val/test split by pageHash (SHA-256 bucket), plus page-level
  * JSON, line-level SFT JSONL, DPO pairs, GRPO specs, hard cases and a manifest. Same input hash ->
- * same split, forever.
+ * same split, forever. Image references are stored as POSIX-normalized RELATIVE paths so datasets
+ * work across Linux, WSL, Windows, Modal and Kaggle.
  */
 import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 
 export const SPLITS = { TRAIN: "train", VAL: "val", TEST: "test" };
 export const TRAIN_UNTIL = 70;
@@ -20,6 +21,21 @@ export function splitForPage(pageHash) {
   if (bucket < TRAIN_UNTIL) return SPLITS.TRAIN;
   if (bucket < VAL_UNTIL) return SPLITS.VAL;
   return SPLITS.TEST;
+}
+
+/**
+ * Normalize an image reference to a POSIX-style path. When it is absolute and inside `rootDir`, it
+ * is made relative to that root (e.g. `crops/<pageHash>/line-0.png`); otherwise it is only
+ * POSIX-normalized. Never returns a bare Windows path.
+ */
+export function toPosixRelative(imageRef, rootDir) {
+  const posix = String(imageRef ?? "").replace(/\\/g, "/");
+  if (!posix) return "";
+  if (!rootDir) return posix;
+  const abs = resolve(rootDir, posix);
+  const rel = relative(resolve(rootDir), abs);
+  if (!rel || rel.startsWith("..") || isAbsolute(rel)) return posix;
+  return rel.replace(/\\/g, "/");
 }
 
 const writeJsonl = (file, rows) => writeFileSync(file, rows.map((row) => JSON.stringify(row)).join("\n") + (rows.length ? "\n" : ""), "utf8");
@@ -45,8 +61,12 @@ export function buildDataset({ pages, outDir = "dataset", generatedAt = new Date
     const lines = page.lines ?? [];
     pageLevel.push({ pageHash: page.pageHash, split, lines: lines.length, decision: page.decision ?? "accept", hardCase: Boolean(page.hardCase) });
     for (const line of lines) {
-      sft.push({ split, messages: [{ role: "system", content: SFT_SYSTEM }, { role: "user", content: line.imageRef ?? page.pageHash }, { role: "assistant", content: line.text }] });
-      if (line.rejectedText !== undefined) dpo.push({ split, prompt: line.imageRef ?? page.pageHash, chosen: line.text, rejected: line.rejectedText });
+      const userContent = line.imageRef ? { type: "image", path: toPosixRelative(line.imageRef, outDir) } : String(line.imageRef ?? page.pageHash);
+      sft.push({ split, messages: [{ role: "system", content: SFT_SYSTEM }, { role: "user", content: userContent }, { role: "assistant", content: line.text }] });
+      const rejected = String(line.rejectedText ?? "");
+      if (rejected && rejected !== String(line.text ?? "")) {
+        dpo.push({ split, prompt: toPosixRelative(line.imageRef ?? "", outDir) || String(page.pageHash), chosen: line.text, rejected: rejected });
+      }
       if (page.hardCase) hardCases.push({ split, pageHash: page.pageHash, reasonCodes: page.reasonCodes ?? [], text: line.text });
     }
     grpo.push({

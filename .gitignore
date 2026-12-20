@@ -13,3 +13,13 @@ dataset/
 coverage/
 *.tmp
 runs/*.pid
+
+__pycache__/
+*.pyc
+
+__pycache__/
+*.pyc
+
+.agents/
+.claude/
+skills-lock.json

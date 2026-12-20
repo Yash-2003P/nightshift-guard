@@ -4,7 +4,9 @@
  * `tirion secrets scan` and falls back to regexes when the CLI is unavailable.
  */
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 export const SECRET_PATTERNS = [
   { name: "nvapi", pattern: /nvapi-[A-Za-z0-9_-]{8,}/ },
@@ -19,6 +21,19 @@ export function loadPolicy(policyFile = "nightshift.policy.json") {
 
 const isTestFile = (path) => /(^|\/)(test|tests|spec)\//.test(path) || /\.(test|spec)\.[cm]?[jm]xs?$/.test(path);
 
+/** Normalize a diff path to POSIX and strip a leading ./ so forbidden-path checks cannot be bypassed. */
+export function normalizeDiffPath(path) {
+  return String(path ?? "")
+    .replace(/\\/g, "/")
+    .replace(/^\.\//, "");
+}
+
+/** Path-independent tirion resolution: env override, then fixed system candidates. */
+export const resolveTirionBin = () =>
+  [process.env.TIRION_BIN, join(homedir(), ".local", "bin", "tirion"), "/usr/local/bin/tirion", "/usr/bin/tirion"].find(
+    (candidate) => candidate && existsSync(candidate)
+  ) ?? "tirion";
+
 /** Enforce nightshift.policy.json blast radius: file count, changed-line count, forbidden paths. */
 export function checkBlastRadius(policy, diffFiles) {
   const violations = [];
@@ -28,8 +43,13 @@ export function checkBlastRadius(policy, diffFiles) {
   const maxLines = policy.maxChangedLines ?? 180;
   if (changedLines > maxLines) violations.push(`maxChangedLines exceeded: ${changedLines} > ${maxLines}`);
   for (const file of diffFiles) {
+    const path = normalizeDiffPath(file.path);
+    if (path.split("/").includes("..")) {
+      violations.push(`forbidden path traversal: ${file.path}`);
+      continue;
+    }
     for (const forbidden of policy.forbiddenPaths ?? []) {
-      if (file.path === forbidden || file.path.startsWith(forbidden)) violations.push(`forbidden path: ${file.path}`);
+      if (path === forbidden || path.startsWith(forbidden)) violations.push(`forbidden path: ${file.path}`);
     }
   }
   return { ok: violations.length === 0, violations };
@@ -82,7 +102,7 @@ export function scanForSecrets(text) {
 }
 
 /** `tirion secrets scan` when the CLI exists; regex fallback otherwise. */
-export function runSecretScan({ bin = process.env.TIRION_BIN ?? "tirion", text = "" } = {}) {
+export function runSecretScan({ bin = resolveTirionBin(), text = "" } = {}) {
   let run;
   try {
     run = spawnSync(bin, ["secrets", "scan", "--stdin"], { input: String(text), encoding: "utf8", timeout: 30_000 });

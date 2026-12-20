@@ -1,21 +1,25 @@
 /**
- * The referee: Consensus Entropy over pairwise grapheme distances, plus hard rejects for invalid
- * graphemes, off-script text, repetition, length-spread layout mismatch, engine disagreement and
- * abstentions. Decides accept / hard_case / reject with reason codes; never rewrites text.
+ * The referee: medoid consensus over pairwise grapheme distances, plus hard rejects for invalid
+ * graphemes, off-script text (per scriptMode), repetition, length-spread layout mismatch, engine
+ * disagreement and explicit abstentions. Unconfigured engines (`skipped: true`) are filtered out
+ * before scoring and never count as `abstained`. Decides accept / hard_case / reject with reason
+ * codes; never rewrites text.
  */
 import {
   checkGraphemeValidity,
   detectMatraClip,
   detectRepetition,
-  devanagariScriptRatio,
-  graphemeDistanceRatio
+  graphemeDistanceRatio,
+  scriptRatioFor
 } from "./devanagari.mjs";
 
 export const DECISIONS = { ACCEPT: "accept", HARD_CASE: "hard_case", REJECT: "reject" };
 
 const ENTROPY_BUCKETS = 4;
 
-const activeResults = (results) => results.filter((result) => !result.abstained && String(result.text ?? "").trim().length > 0);
+/** Engines that actually scored: skipped (unconfigured) and abstained engines are excluded. */
+const activeResults = (results) =>
+  results.filter((result) => result.skipped !== true && !result.abstained && String(result.text ?? "").trim().length > 0);
 
 function pairwiseDistances(texts) {
   const distances = [];
@@ -47,7 +51,26 @@ function lengthSpread(texts) {
 }
 
 /**
- * Judge one page's engine results. `results` is a list of `{ engine, text, abstained?, layoutF1? }`.
+ * Medoid of the candidate texts: the one minimizing the sum of pairwise grapheme distances to the
+ * others. Ties break to the shortest non-empty text (a long hallucinating outlier never wins), then
+ * to input order. This replaces the old longest-text consensus.
+ */
+export function medoidText(texts) {
+  const nonEmpty = texts.filter((text) => String(text ?? "").trim().length > 0);
+  const pool = nonEmpty.length > 0 ? nonEmpty : [...texts];
+  if (pool.length === 0) return "";
+  const ranked = pool
+    .map((text, index) => ({
+      text,
+      index,
+      cost: pool.reduce((sum, other, otherIndex) => (otherIndex === index ? sum : sum + graphemeDistanceRatio(text, other)), 0)
+    }))
+    .sort((a, b) => a.cost - b.cost || a.text.length - b.text.length || a.index - b.index);
+  return ranked[0].text;
+}
+
+/**
+ * Judge one page's engine results. `results` is a list of `{ engine, text, abstained?, skipped?, layoutF1? }`.
  * Returns `{ decision, reasonCodes, metrics, consensus }`.
  */
 export function refereeResults(results, policy = {}) {
@@ -58,10 +81,13 @@ export function refereeResults(results, policy = {}) {
     acceptRatio: policy.devanagariRatioAccept ?? 0.9,
     rejectRatio: policy.devanagariRatioReject ?? 0.1
   };
+  const scriptMode = policy.scriptMode ?? "hi";
   const reasonCodes = new Set();
+  // Unconfigured engines are filtered BEFORE scoring: they never count as `abstained`.
+  const scoring = results.filter((result) => result.skipped !== true);
   const active = activeResults(results);
-  if (results.length === 0 || active.length === 0) reasonCodes.add("empty");
-  if (results.some((result) => result.abstained)) reasonCodes.add("abstained");
+  if (scoring.length === 0 || active.length === 0) reasonCodes.add("empty");
+  if (scoring.some((result) => result.abstained)) reasonCodes.add("abstained");
 
   for (const result of active) {
     if (!checkGraphemeValidity(result.text).valid) reasonCodes.add("grapheme_valid");
@@ -77,8 +103,8 @@ export function refereeResults(results, policy = {}) {
   const maxDistance = distances.length === 0 ? 0 : Math.max(...distances);
   if (maxDistance > limits.hard) reasonCodes.add("disagreement");
 
-  const consensus = texts.length === 0 ? "" : texts.reduce((a, b) => (b.length >= a.length ? b : a));
-  const scriptRatio = devanagariScriptRatio(consensus);
+  const consensus = medoidText(texts);
+  const scriptRatio = scriptRatioFor(consensus, scriptMode);
   if (consensus.trim().length > 0 && scriptRatio < limits.acceptRatio) reasonCodes.add("script_ratio");
 
   const hardRejects = ["grapheme_valid", "repetition", "layout_mismatch", "disagreement"].filter((code) => reasonCodes.has(code));
@@ -96,11 +122,13 @@ export function refereeResults(results, policy = {}) {
     consensus,
     metrics: {
       engines: results.length,
+      scoringEngines: scoring.length,
       activeEngines: active.length,
       maxPairwiseDistance: maxDistance,
       consensusEntropy: consensusEntropy(distances),
       lengthRatioSpread: spread,
-      scriptRatio
+      scriptRatio,
+      scriptMode
     }
   };
 }

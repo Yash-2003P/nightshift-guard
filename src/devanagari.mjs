@@ -109,3 +109,79 @@ export function cleanTextConservative(text) {
   });
   return kept.join("").replace(/[ \t]+/g, " ").trim();
 }
+
+/**
+ * Share of letters that are Latin, over the same letter denominator as `devanagariScriptRatio`.
+ * Used by the `en`/`hi-en` script modes so Latin text is never judged off-script.
+ */
+export function latinScriptRatio(text) {
+  const isLatin = (cp) => (cp >= 0x0041 && cp <= 0x005a) || (cp >= 0x0061 && cp <= 0x007a);
+  let latin = 0;
+  let letters = 0;
+  for (const ch of String(text ?? "")) {
+    if (/\p{M}/u.test(ch)) continue;
+    const cp = ch.codePointAt(0);
+    const letter = isLatin(cp) || (cp >= DEVD && cp <= DEVD_END) || (cp >= 0x0980 && cp <= 0x09ff) || (cp >= 0x0a80 && cp <= 0x0aff);
+    if (!letter) continue;
+    letters += 1;
+    if (isLatin(cp)) latin += 1;
+  }
+  return letters === 0 ? 0 : latin / letters;
+}
+
+/** Expected-script ratio for a scriptMode: `en` counts Latin, `hi-en` accepts Devanagari+Latin, others count Devanagari. */
+export function scriptRatioFor(text, scriptMode = "hi") {
+  if (scriptMode === "en") return latinScriptRatio(text);
+  if (scriptMode === "hi-en") return Math.min(1, devanagariScriptRatio(text) + latinScriptRatio(text));
+  return devanagariScriptRatio(text);
+}
+
+/** Grapheme CER: grapheme edit distance over the reference length (an empty reference divides by 1). */
+export function computeGraphemeCer(reference, hypothesis) {
+  const refLength = graphemes(reference).length;
+  return graphemeEditDistance(reference, hypothesis) / Math.max(refLength, 1);
+}
+
+const intersectionArea = (a, b) => {
+  const x1 = Math.max(a.x, b.x);
+  const y1 = Math.max(a.y, b.y);
+  const x2 = Math.min(a.x + a.width, b.x + b.width);
+  const y2 = Math.min(a.y + a.height, b.y + b.height);
+  return x2 > x1 && y2 > y1 ? (x2 - x1) * (y2 - y1) : 0;
+};
+
+/** Intersection-over-union of two `{ x, y, width, height }` boxes. */
+export function boxIoU(a, b) {
+  const inter = intersectionArea(a, b);
+  if (inter <= 0) return 0;
+  const union = a.width * a.height + b.width * b.height - inter;
+  return union <= 0 ? 0 : inter / union;
+}
+
+/**
+ * Layout F1: greedy box matching at `iouThreshold`; unmatched predictions are false positives and
+ * unmatched references are false negatives. Two empty box lists score 1 (perfect agreement).
+ */
+export function computeLayoutF1(refBoxes = [], predBoxes = [], iouThreshold = 0.5) {
+  const remaining = [...refBoxes];
+  let matched = 0;
+  for (const pred of predBoxes) {
+    let bestIndex = -1;
+    let bestIoU = iouThreshold;
+    remaining.forEach((ref, index) => {
+      const iou = boxIoU(ref, pred);
+      if (iou > bestIoU) {
+        bestIoU = iou;
+        bestIndex = index;
+      }
+    });
+    if (bestIndex >= 0) {
+      matched += 1;
+      remaining.splice(bestIndex, 1);
+    }
+  }
+  const fp = predBoxes.length - matched;
+  const fn = remaining.length;
+  if (matched + fp + fn === 0) return 1;
+  return (2 * matched) / (2 * matched + fp + fn);
+}
