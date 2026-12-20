@@ -5,6 +5,7 @@
   "main": "index.js",
   "scripts": {
     "test": "node --test test/*.test.mjs",
+    "doctor": "node src/preflight.mjs doctor",
     "demo:crash": "node src/cli.mjs demo-crash",
     "batch": "node src/cli.mjs run-batch",
     "shift": "node src/cli.mjs shift",

@@ -20,6 +20,7 @@ import { hashFile, pageHash } from "./intake.mjs";
 import { createLogger } from "./logger.mjs";
 import { createNightshiftMemory } from "./memory.mjs";
 import { effectsFile, resumePageFromDisk, runOrResumePage } from "./page-workflow.mjs";
+import { doctorMain } from "./preflight.mjs";
 import { refereeResults } from "./referee.mjs";
 import { writeMorningReport } from "./report.mjs";
 import { loadPolicy } from "./verifier.mjs";
@@ -291,7 +292,8 @@ export async function main() {
   const [command, ...rest] = process.argv.slice(2);
   const flags = parseArgs(rest);
   const options = { runsDir: flags.runs, flags };
-  if (command === "demo-crash") await cmdDemoCrash(options);
+  if (command === "doctor") process.exitCode = doctorMain();
+  else if (command === "demo-crash") await cmdDemoCrash(options);
   else if (command === "run-batch" || command === "batch") await cmdRunBatch(options);
   else if (command === "shift") await cmdShift(options);
   else if (command === "heal") await cmdHeal(options);
@@ -301,7 +303,7 @@ export async function main() {
     writeMorningReport({ runsDir: options.runsDir, memory });
   } else if (command === "import-results") await cmdImportResults(options);
   else {
-    console.error("usage: node src/cli.mjs demo-crash|run-batch|shift|heal|report|import-results [--input DIR] [--runs DIR] [--live] [--hours N] [--tick-minutes M] [--limit N] [--script-mode MODE] [--file PATH]");
+    console.error("usage: node src/cli.mjs doctor|demo-crash|run-batch|shift|heal|report|import-results [--input DIR] [--runs DIR] [--live] [--hours N] [--tick-minutes M] [--limit N] [--script-mode MODE] [--file PATH]");
     process.exitCode = 1;
   }
 }

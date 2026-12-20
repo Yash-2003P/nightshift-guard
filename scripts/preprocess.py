@@ -17,6 +17,7 @@ import argparse
 import json
 import os
 import sys
+import tempfile
 
 import numpy as np
 
@@ -25,6 +26,17 @@ try:
 except ImportError:  # pragma: no cover - exercised only on machines without OpenCV
     print(json.dumps({"error": "opencv (cv2) is not installed"}), file=sys.stderr)
     sys.exit(2)
+
+# Trusted output roots only. These come from OS/runtime constants, never from argparse.
+SAFE_WRITE_ROOTS = [os.path.realpath(os.getcwd()), os.path.realpath(tempfile.gettempdir()), "/kaggle/working"]
+
+
+def sanitize_output_path(raw_path):
+    """Resolve `raw_path` and require it to stay below a trusted output root (S8707 guard)."""
+    resolved = os.path.realpath(os.path.abspath(raw_path))
+    if not any(resolved == root or resolved.startswith(root + os.sep) for root in SAFE_WRITE_ROOTS):
+        raise ValueError(f"output path escapes the allowed write roots: {raw_path}")
+    return resolved
 
 
 def build_parser():
@@ -95,6 +107,12 @@ def write_line_crops(binary, out_dir, pad_top, pad_bottom):
 
 def main():
     args = build_parser().parse_args()
+    try:
+        safe_out_dir = sanitize_output_path(args.out_dir)
+    except ValueError as error:
+        print(json.dumps({"error": str(error)}), file=sys.stderr)
+        return 2
+
     gray = cv2.imread(args.image, cv2.IMREAD_GRAYSCALE)
     if gray is None:
         print(json.dumps({"error": f"cannot read image: {args.image}"}), file=sys.stderr)
@@ -110,7 +128,7 @@ def main():
         processed = gray.copy()
         ink_conservation = 1.0
 
-    crops = write_line_crops(processed, args.out_dir, args.pad_top, args.pad_bottom)
+    crops = write_line_crops(processed, safe_out_dir, args.pad_top, args.pad_bottom)
     print(json.dumps({"image": args.image, "view": args.view, "inkConservation": ink_conservation, "lineCrops": crops, "lines": len(crops)}))
     return 0
 

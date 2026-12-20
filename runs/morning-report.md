@@ -1,5 +1,5 @@
 # NightShift Morning Report
-Generated: 2026-12-20T10:58:40.903Z
+Generated: 2026-12-20T12:59:27.700Z
 
 ## Shift summary
 - Pages taken in: 3 (3 unique)
@@ -7,7 +7,7 @@ Generated: 2026-12-20T10:58:40.903Z
 - Page checkpoints: 3; heal checkpoints: 0
 
 ## Crash (Pull-the-Plug) proof
-- Killed runs: 8; resumed runs: 7
+- Killed runs: 9; resumed runs: 8
 - Completed steps repeated after resume: 0
 
 ## Agent handoffs

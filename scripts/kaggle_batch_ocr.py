@@ -20,8 +20,20 @@ import hashlib
 import json
 import os
 import sys
+import tempfile
 
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp")
+
+# Trusted output roots only. These come from OS/runtime constants, never from argparse.
+SAFE_WRITE_ROOTS = [os.path.realpath(os.getcwd()), os.path.realpath(tempfile.gettempdir()), "/kaggle/working"]
+
+
+def sanitize_output_path(raw_path):
+    """Resolve `raw_path` and require it to stay below a trusted output root (S8707 guard)."""
+    resolved = os.path.realpath(os.path.abspath(raw_path))
+    if not any(resolved == root or resolved.startswith(root + os.sep) for root in SAFE_WRITE_ROOTS):
+        raise ValueError(f"output path escapes the allowed write roots: {raw_path}")
+    return resolved
 
 
 def build_parser():
@@ -103,24 +115,31 @@ def ocr_image(path, engine):
 
 def main():
     args = build_parser().parse_args()
-    if not os.path.isdir(args.input):
+    safe_input = os.path.realpath(args.input)
+    if not os.path.isdir(safe_input):
         print(json.dumps({"error": f"input folder not found: {args.input}"}), file=sys.stderr)
         return 2
 
-    out_dir = os.path.dirname(os.path.abspath(args.out))
+    try:
+        safe_out = sanitize_output_path(args.out)
+    except ValueError as error:
+        print(json.dumps({"error": str(error)}), file=sys.stderr)
+        return 2
+
+    out_dir = os.path.dirname(safe_out)
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
-    processed = load_processed(args.out)
-    images = discover_images(args.input, args.limit)
+    processed = load_processed(safe_out)
+    images = discover_images(safe_input, args.limit)
 
     written = 0
-    with open(args.out, "a", encoding="utf-8") as handle:
+    with open(safe_out, "a", encoding="utf-8") as handle:
         for path in images:
             page_hash = page_hash_of(path)
             if page_hash in processed:
                 continue
             lines = ocr_image(path, args.engine)
-            image_ref = relative_ref(path, args.input)
+            image_ref = relative_ref(path, safe_input)
             for line_id, text in enumerate(lines):
                 handle.write(
                     json.dumps(
@@ -131,7 +150,7 @@ def main():
                 )
                 written += 1
             processed.add(page_hash)
-    print(json.dumps({"out": args.out, "pages": len(images), "resumed": len(processed), "written": written}))
+    print(json.dumps({"out": safe_out, "pages": len(images), "resumed": len(processed), "written": written}))
     return 0
 
 
