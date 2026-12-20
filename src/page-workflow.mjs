@@ -52,12 +52,15 @@ export function checkpointSaver(runsDir, pageHash) {
 
 export const readSavedCheckpoint = (runsDir, pageHash) => JSON.parse(readFileSync(checkpointFile(runsDir, pageHash), "utf8"));
 
-/** Extract the first JSON object embedded in an agent reply; null when there is none. */
+/** Extract the first JSON object embedded in an agent reply; null when there is none.
+ * Regex-free indexOf/lastIndexOf slicing: no backtracking (SonarQube javascript:S8786). */
 export function parseAgentJson(content) {
-  const match = String(content ?? "").match(/\{[\s\S]*\}/);
-  if (!match) return null;
+  const text = String(content ?? "");
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start === -1 || end < start) return null;
   try {
-    return JSON.parse(match[0]);
+    return JSON.parse(text.slice(start, end + 1));
   } catch {
     return null;
   }
@@ -82,7 +85,7 @@ export function parseRouterAction(content, refereeDecision) {
  * The deterministic tools around the agents. `engines`/`policy`/`memory`/`scriptMode` are captured in
  * the closures; `hangProbe` simulates a mid-superstep crash for the Pull-the-Plug proof.
  */
-export function pageTools(runsDir, { hangProbe = false, engines, policy = {}, memory, scriptMode = "hi-en" } = {}) {
+export function pageTools(runsDir, { hangProbe = false, engines, policy = {}, memory, scriptMode = "hi-en", doctorSummary = null } = {}) {
   const effects = effectsFile(runsDir);
   const record = (name, fields) => appendFileSync(effects, `${JSON.stringify({ at: new Date().toISOString(), tool: name, ...fields })}\n`, "utf8");
   return [
@@ -103,7 +106,7 @@ export function pageTools(runsDir, { hangProbe = false, engines, policy = {}, me
       execute: async ({ pageHash }) => {
         record("probe", { pageHash });
         if (hangProbe) await new Promise(() => {});
-        return { pageHash, engines: ["indra", "surya", "chitrapathak"], inkConservation: 1 };
+        return { pageHash, engines: ["indra", "surya", "chitrapathak"], inkConservation: 1, ...(doctorSummary ? { doctorSummary } : {}) };
       }
     }),
     tool({
@@ -224,14 +227,15 @@ export function createPageRunner({
   engines,
   policy,
   memory,
-  scriptMode
+  scriptMode,
+  doctorSummary
 } = {}) {
   const resolvedPolicy = policy ?? loadPolicy();
   const resolvedEngines = engines ?? createEngines();
   const resolvedScriptMode = scriptMode ?? resolvedPolicy.scriptMode ?? "hi-en";
   const { shiftLeadModel, decisionRouterModel } = createPageModels(live);
   const tools = new ToolRegistry();
-  for (const definition of pageTools(runsDir, { hangProbe, engines: resolvedEngines, policy: resolvedPolicy, memory, scriptMode: resolvedScriptMode })) {
+  for (const definition of pageTools(runsDir, { hangProbe, engines: resolvedEngines, policy: resolvedPolicy, memory, scriptMode: resolvedScriptMode, doctorSummary })) {
     tools.register(definition);
   }
   const providers = new ProviderRegistry();
@@ -248,9 +252,9 @@ export function createPageRunner({
 }
 
 /** Run the page workflow, or resume it from the atomic checkpoint when one exists for the pageHash. */
-export async function runOrResumePage({ page, runsDir, live = false, hangProbe = false, journal = false, engines, policy, memory, scriptMode } = {}) {
+export async function runOrResumePage({ page, runsDir, live = false, hangProbe = false, journal = false, engines, policy, memory, scriptMode, doctorSummary } = {}) {
   const pageHash = page.pageHash;
-  const { runner, workflow } = createPageRunner({ runsDir, pageHash, live, hangProbe, journal, engines, policy, memory, scriptMode });
+  const { runner, workflow } = createPageRunner({ runsDir, pageHash, live, hangProbe, journal, engines, policy, memory, scriptMode, doctorSummary });
   const file = checkpointFile(runsDir, pageHash);
   if (existsSync(file)) {
     const { checkpoint } = readSavedCheckpoint(runsDir, pageHash);
@@ -260,8 +264,8 @@ export async function runOrResumePage({ page, runsDir, live = false, hangProbe =
 }
 
 /** Resume a killed run from the checkpoint on disk; completed steps are not repeated. */
-export function resumePageFromDisk({ pageHash, runsDir, live = false, journal = false, engines, policy, memory, scriptMode } = {}) {
+export function resumePageFromDisk({ pageHash, runsDir, live = false, journal = false, engines, policy, memory, scriptMode, doctorSummary } = {}) {
   const { checkpoint } = readSavedCheckpoint(runsDir, pageHash);
-  const { runner, workflow } = createPageRunner({ runsDir, pageHash, live, journal, engines, policy, memory, scriptMode });
+  const { runner, workflow } = createPageRunner({ runsDir, pageHash, live, journal, engines, policy, memory, scriptMode, doctorSummary });
   return runner.resume(workflow.workflow, { input: checkpoint.state.input }, { checkpoint });
 }
