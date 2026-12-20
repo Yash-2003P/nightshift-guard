@@ -23,34 +23,35 @@ Teams digitizing real **Devanagari (Hindi, Marathi, Nepali), mixed Hindi-English
 
 ```mermaid
 flowchart TB
-    subgraph INPUT["1. Input & Immutable Policy"]
-        IMG["Page Images (--input DIR)<br/>(hi, en, hi-en, mr, ne)"]
-        KAG["Optional Kaggle T4 x2 JSONL<br/>(import-results --file)"]
+    subgraph INPUT["1. Input, Doctor & Immutable Policy"]
+        IMG["Page Images (--input DIR)<br/>hi, en, hi-en, mr, ne"]
+        KAG["Kaggle T4 x2 JSONL<br/>(import-results --file)"]
+        DOC["src/preflight.mjs (npm run doctor)<br/>Checks .venv, llama-server, GGUFs & keys"]
         POL["nightshift.policy.json + POLICIES.md + AGENTS.md"]
     end
 
     subgraph OMEGA["2. Omega Orchestration & Durability (JS ESM)"]
-        Q["createWorkQueue (JSONL)<br/>+ Lockfile + SIGINT/SIGTERM"]
+        Q["createWorkQueue (JSONL)<br/>+ Lockfile + SIGINT / SIGTERM"]
         PW["src/page-workflow.mjs (9-Step AgentWorkflowRunner)<br/>Atomic Checkpoint per pageHash"]
-        MEM["src/memory.mjs (Attempts & Quarantine < 2)"]
+        MEM["src/memory.mjs (Attempts & Quarantine max 2)"]
     end
 
     subgraph PAGE["3. Per-Page Agentic OCR Pipeline"]
         INT["intake.mjs (SHA-256 + legacy-font audit)"]
-        PRE["scripts/preprocess.py<br/>(raw / sauvola + inkConservation + padded line crops)"]
-        A1["Agent 1: shift-lead (tools: [])<br/>Picks raw vs sauvola view"]
-        ENG["engines.mjs (Sequential, 1 llama-server at a time)<br/>Indra 1.3.1 -> Surya 2.5 -> Chitrapathak-2 -> Chandra 2<br/>(local GGUF OR Modal vLLM)"]
+        PRE["scripts/preprocess.py<br/>raw or sauvola + inkConservation + padded line crops"]
+        A1["Agent 1: shift-lead (tools: none)<br/>Picks raw vs sauvola view"]
+        ENG["engines.mjs (Sequential, 1 llama-server at a time)<br/>Indra 1.3.1 -> Surya 2.5 -> Chitrapathak-2 -> Chandra 2<br/>Optional Modal Patram 1.5 (scripts/modal_patram.py)"]
         REF["referee.mjs (Medoid + Consensus Entropy)<br/>skipped != abstained; hi-en aware"]
-        A2["Agent 2: decision-router (tools: [])<br/>ACCEPT | SWITCH_VIEW | ESCALATE_CHANDRA |<br/>QUEUE_HARD_CASE | REJECT"]
+        A2["Agent 2: decision-router (tools: none)<br/>ACCEPT / SWITCH_VIEW / ESCALATE_CHANDRA /<br/>QUEUE_HARD_CASE / REJECT"]
         CLN["cleaner.mjs (Line-level drops; zero LM rewrite)"]
     end
 
     subgraph HEAL["4. Self-Healing Loop (src/heal-workflow.mjs)"]
-        A3["Agent 3: referee-qa<br/>(write_repair_brief confined via path.relative to briefs/)"]
+        A3["Agent 3: referee-qa<br/>write_repair_brief confined via path.relative to briefs/"]
         A4["Agent 4: healer-fixer (Cookbook 52)<br/>SubagentSupervisor -> headless tirion<br/>Isolated branch nightshift/heal-* (inheritEnv: false)"]
-        VF["verifier.mjs (Deterministic Gate)<br/>Protected paths + blast radius + no .skip/NOSONAR<br/>+ golden graphemeCer & layoutF1 + npm test + secrets"]
-        GATE["decisionStep (routes strictly on verify_fix!)"]
-        A5["Agent 5: verifier-reporter (tools: [])<br/>Narrates verdict & Morning Report"]
+        VF["verifier.mjs (Deterministic Gate)<br/>Protected paths + blast radius + no .skip or NOSONAR<br/>+ golden graphemeCer & layoutF1 + npm test + secrets"]
+        GATE["decisionStep (routes strictly on verify_fix)"]
+        A5["Agent 5: verifier-reporter (tools: none)<br/>Narrates verdict & Morning Report"]
     end
 
     subgraph OUT["5. Verified Artifacts"]
@@ -61,6 +62,7 @@ flowchart TB
 
     IMG --> Q --> PW
     KAG --> REF
+    DOC --> A1 & A4
     POL --> A1 & A2 & A3 & VF
     PW --> INT --> PRE --> A1 --> ENG --> REF --> A2 --> CLN --> DS
     DS -->|"Rejects / Hard Cases"| A3 --> A4 --> VF --> GATE
@@ -78,7 +80,7 @@ flowchart TB
 sequenceDiagram
     participant CLI as cli.mjs (demo-crash / shift)
     participant WF as AgentWorkflowRunner (9 steps)
-    participant Disk as runs/checkpoints/{pageHash}.json
+    participant Disk as runs/checkpoints/pageHash.json
     participant Log as runs/effects.jsonl
 
     CLI->>WF: runOrResumePage(page)
@@ -114,20 +116,22 @@ nightshift-guard/
 │   ├── indra_runner.py          # Indra OCR 1.2/1.3 wrapper (default, NOT tiny)
 │   ├── preprocess.py            # OpenCV Sauvola, inkConservation & padded PNG line crops
 │   ├── modal_ocr.py             # Modal vllm serve OpenAI-compatible remote OCR endpoint
+│   ├── modal_patram.py          # Modal L40S endpoint for Patram 1.5 (abstained referee)
 │   ├── kaggle_batch_ocr.py      # Kaggle T4 x2 resumable batch worker (JSONL output)
 │   └── hang-probe-child.mjs     # Child fixture for SIGKILL Pull-the-Plug proof
 ├── src/
 │   ├── agents.mjs               # 5-agent specs, NIM priority/fallback chain, path-safe brief tool
 │   ├── cleaner.mjs              # Line-level drop rules (hi-en aware, never rewrites words)
-│   ├── cli.mjs                  # shift, run-batch, heal, report, import-results, demo-crash
+│   ├── cli.mjs                  # shift, run-batch, heal, report, doctor, import-results, demo-crash
 │   ├── dataset.mjs              # Deterministic SHA-256 split by pageHash (SFT, DPO, GRPO)
 │   ├── devanagari.mjs           # Intl.Segmenter graphemes, CER, layoutF1, matra/halant checks
-│   ├── engines.mjs              # Sequential withLlamaServer + local/Modal + async Indra
+│   ├── engines.mjs              # Sequential withLlamaServer + local/Modal + Patram + async Indra
 │   ├── heal-workflow.mjs        # Checkpointed heal graph (qa -> healer -> verify -> gate)
 │   ├── intake.mjs               # SHA-256 hashing, dedup, legacy-font audit, matra padding
 │   ├── logger.mjs               # Dual logger (night-shift.log + events.jsonl) with redaction
 │   ├── memory.mjs               # Persistent attempt counter & quarantine (< 2)
 │   ├── page-workflow.mjs        # 9-step checkpointed OCR graph keyed by pageHash
+│   ├── preflight.mjs            # Deterministic doctor preflight checking env, binaries & models
 │   ├── referee.mjs              # Medoid + Consensus Entropy + skipped != abstained
 │   ├── report.mjs               # Honest static runs/morning-report.{md,html}
 │   ├── tirion-healer.mjs        # Cookbook 52 SubagentSupervisor invoking headless tirion
@@ -144,15 +148,15 @@ nightshift-guard/
 | Agent | Omega Primitive | Allowed Tools / Scope | Hard Enforcement |
 |---|---|---|---|
 | **`shift-lead`** | `agentStep` | `[]` *(read-only)* | Invalid JSON safely falls back to `view: "raw"` |
-| **`decision-router`** | `agentStep` | `[]` *(read-only)* | Strict JSON (`ACCEPT \| SWITCH_VIEW \| ESCALATE_CHANDRA \| QUEUE_HARD_CASE \| REJECT`), fallback to Referee |
+| **`decision-router`** | `agentStep` | `[]` *(read-only)* | Strict JSON (`ACCEPT`, `SWITCH_VIEW`, `ESCALATE_CHANDRA`, `QUEUE_HARD_CASE`, `REJECT`), fallback to Referee |
 | **`referee-qa`** | `agentStep` | `write_repair_brief` *(only `briefs/`)* | Sanitized IDs + `path.relative` guard blocks `../` & prefix escapes; respects `attempts < 2` |
 | **`healer-fixer`** | `SubagentSupervisor` + `LocalSandbox` | Headless `tirion --prompt -` on `nightshift/heal-*` | `inheritEnv: false`, `--in-process`, `--timeout 180`, `--max-model-requests 12`, exit-`75` retry cap `2` |
 | **`verifier-reporter`** | `agentStep` + `verifier.mjs` | Deterministic checks only | Blocks 11 protected paths, `..`, `>4` files, `>180` lines, `.skip(`/`.only(`/ `NOSONAR`/ `eslint-disable`, deleted tests, regressed `graphemeCer`/`layoutF1`, secrets |
 
 ### Model Lineup (100% Path-Independent)
 
-* **Local CPU OCR Pool (0 API credits, sequential):** `indra-ocr >= 1.3.1` (~114 MB ONNX CPU) → `datalab-to/surya-ocr-2.5-gguf` (`Q8_0` + `mmproj`, `--special --jinja`) → `mradermacher/Chitrapathak-2-GGUF` (`Q5_K_M`) → `prithivMLmods/chandra-ocr-2-GGUF` (`Q4_K_M`, hard cases only). Optional / Modal: `Patram 1.5` (`abstained` signal).
-* **Remote Modal / Kaggle Workers:** `ENGINE_BACKEND=modal` calls `scripts/modal_ocr.py` (`vllm serve`); `scripts/kaggle_batch_ocr.py` exports JSONL ingested via `npm run import-results -- --file <path>`.
+* **Local CPU OCR Pool (0 API credits, sequential):** `indra-ocr >= 1.3.1` (~114 MB ONNX CPU) → `datalab-to/surya-ocr-2.5-gguf` (`Q8_0` + `mmproj`, `--special --jinja`) → `mradermacher/Chitrapathak-2-GGUF` (`Q5_K_M`) → `prithivMLmods/chandra-ocr-2-GGUF` (`Q4_K_M`, hard cases only).
+* **Remote Modal / Kaggle Workers:** `scripts/modal_patram.py` serves `bharatgenai/Patram1.5-7B` (`abstained` signal on Modal L40S); `ENGINE_BACKEND=modal` calls `scripts/modal_ocr.py` (`vllm serve`); `scripts/kaggle_batch_ocr.py` exports JSONL ingested via `npm run import-results -- --file <path>`.
 * **Omega Agents & Tirion Coding Chain (NVIDIA NIM, keyless `EchoModelProvider` in tests):**
   `qwen/qwen4-35b-a3b` → `nvidia/nemotron-3.5-super-vl-120b-a12b` / `nvidia/nemotron-3.5-lightning-30b-a3b` → `minimaxai/minimax-m3.1-flash` → `moonshotai/kimi-k3.1-pro` → `poolside/laguna-xs-2.1` / `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning`.
 
@@ -161,9 +165,10 @@ nightshift-guard/
 ## Quick Start & Commands
 
 ```bash
-# 1. Install Node dependencies (Node >= 22.18)
+# 1. Install Node dependencies (Node >= 22.18) and run preflight diagnostics
 npm install
 cp .env.example .env   # Optional: set NVIDIA_NIM_API_KEY & local model paths
+npm run doctor
 
 # 2. Keyless tests, batch & Pull-the-Plug SIGKILL recovery proof
 npm test
