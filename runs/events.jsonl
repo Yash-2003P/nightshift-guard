@@ -36,3 +36,5 @@
 {"at":"2026-12-20T10:58:40.901Z","kind":"crash.resumed","pageHash":"bb3f815357dfae1010761e942e2104e2fd6dfeea0ab7b9f28879dc8c6039cf9e","status":"succeeded"}
 {"at":"2026-12-20T12:59:27.659Z","kind":"crash.killed","pageHash":"bb3f815357dfae1010761e942e2104e2fd6dfeea0ab7b9f28879dc8c6039cf9e","signal":"SIGKILL"}
 {"at":"2026-12-20T12:59:27.697Z","kind":"crash.resumed","pageHash":"bb3f815357dfae1010761e942e2104e2fd6dfeea0ab7b9f28879dc8c6039cf9e","status":"succeeded"}
+{"at":"2026-12-20T13:02:36.472Z","kind":"crash.killed","pageHash":"bb3f815357dfae1010761e942e2104e2fd6dfeea0ab7b9f28879dc8c6039cf9e","signal":"SIGKILL"}
+{"at":"2026-12-20T13:02:36.484Z","kind":"crash.resumed","pageHash":"bb3f815357dfae1010761e942e2104e2fd6dfeea0ab7b9f28879dc8c6039cf9e","status":"succeeded"}
