@@ -155,7 +155,7 @@ nightshift-guard/
 
 ### Model Lineup (100% Path-Independent)
 
-* **Local CPU OCR Pool (0 API credits, sequential):** `indra-ocr >= 1.3.1` (~114 MB ONNX CPU) → `datalab-to/surya-ocr-2.5-gguf` (`Q8_0` + `mmproj`, `--special --jinja`) → `mradermacher/Chitrapathak-2-GGUF` (`Q5_K_M`) → `prithivMLmods/chandra-ocr-2-GGUF` (`Q4_K_M`, hard cases only).
+* **Local CPU OCR Pool (0 API credits, sequential):** `indra-ocr >= 1.3.1` (~114 MB ONNX CPU) → `datalab-to/surya-ocr-2.5-gguf` (`Q8_0` + `mmproj`, `--special --jinja`) → IndicOCR `IndicBlockOCR` (`Q8_0`, Bodhan AI / AI4Bharat) → `mradermacher/Chitrapathak-2-GGUF` (`Q5_K_M`) → `prithivMLmods/chandra-ocr-2-GGUF` (`Q4_K_M`, hard cases only).
 * **Remote Modal / Kaggle Workers:** `scripts/modal_patram.py` serves `bharatgenai/Patram1.5-7B` (`abstained` signal on Modal L40S); `ENGINE_BACKEND=modal` calls `scripts/modal_ocr.py` (`vllm serve`); `scripts/kaggle_batch_ocr.py` exports JSONL ingested via `npm run import-results -- --file <path>`.
 * **Omega Agents & Tirion Coding Chain (NVIDIA NIM, keyless `EchoModelProvider` in tests):**
   `qwen/qwen4-35b-a3b` → `nvidia/nemotron-3.5-super-vl-120b-a12b` / `nvidia/nemotron-3.5-lightning-30b-a3b` → `minimaxai/minimax-m3.1-flash` → `moonshotai/kimi-k3.1-pro` → `poolside/laguna-xs-2.1` / `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning`.
@@ -196,3 +196,5 @@ npm run report   # open runs/morning-report.html in any browser
 ## License
 
 [Apache-2.0](LICENSE) — check upstream OCR model cards for individual weight licenses.
+
+Built with IndicOCR from Bodhan AI / AI4Bharat.

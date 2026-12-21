@@ -8,7 +8,8 @@
 import { execFile, spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { request } from "node:http";
-import { dirname, join } from "node:path";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
@@ -28,6 +29,27 @@ export function resolvePythonBin() {
   const candidates = [join(repoRoot, ".venv", "bin", "python"), join(repoRoot, ".venv", "Scripts", "python.exe"), "python3"];
   return candidates.find((candidate) => candidate === "python3" || existsSync(candidate)) ?? "python3";
 }
+
+/**
+ * Resolve the llama-server binary path-independently (no PATH-dependent hardcode): `LLAMA_SERVER_BIN`
+ * first, then `~/.local/bin/llama-server`, `/usr/local/bin/llama-server`, `/usr/bin/llama-server`.
+ * Falls back to the bare name so a PATH-installed binary still works.
+ */
+export function resolveLlamaServerBin() {
+  const candidates = [
+    process.env.LLAMA_SERVER_BIN ?? "",
+    join(homedir(), ".local", "bin", "llama-server"),
+    "/usr/local/bin/llama-server",
+    "/usr/bin/llama-server"
+  ].filter((candidate) => candidate.length > 0);
+  return candidates.find((candidate) => existsSync(candidate)) ?? "llama-server";
+}
+
+/** Relative GGUF paths (e.g. `./models/...` from .env) resolve against the repo root, never the CWD. */
+const resolveModelPath = (modelPath) => {
+  if (!modelPath) return "";
+  return isAbsolute(modelPath) ? modelPath : join(HERE, "..", modelPath);
+};
 
 /** Sniff the real MIME type from the file extension so vision requests are not mislabeled. */
 export function mimeForPath(imagePath) {
@@ -129,8 +151,7 @@ async function llamaOcrRequest({ baseUrl, imagePath, prompt, model }) {
 }
 
 /** OpenAI-compatible Modal endpoint (`vllm serve` behind `modal.web_server`); Bearer-key auth. */
-async function modalOcrRequest({ imagePath, prompt, model }) {
-  const baseUrl = process.env.MODAL_OCR_URL;
+async function modalOcrRequest({ imagePath, prompt, model, baseUrl = process.env.MODAL_OCR_URL }) {
   if (!baseUrl) throw new Error("MODAL_OCR_URL is not set for the modal backend");
   const image = readFileSync(imagePath).toString("base64");
   const mime = mimeForPath(imagePath);
@@ -173,6 +194,11 @@ const llamaArgs = ({ model, mmproj, port, threads = 4, extraArgs = [] }) => [
   "0",
   "--threads",
   String(threads),
+  // Cap context and parallel slots so 3B/5B GGUFs fit inside ~5.8 GiB WSL RAM (S4036-clean sizing).
+  "-c",
+  "4096",
+  "-np",
+  "1",
   ...extraArgs
 ];
 
@@ -190,17 +216,19 @@ export async function runIndraOcr(page, { threads = 4 } = {}) {
   } catch (error) {
     throw new Error(`indra_runner failed: ${String(error.stderr ?? "").trim() || error.message}`);
   }
-  return { engine: "indra", ...JSON.parse(stdout) };
+  const parsed = JSON.parse(stdout);
+  // Referee and runEnginesForPage consume `text`; older runners only emit `lines`, so join them.
+  return { engine: "indra", ...parsed, text: parsed.text || (parsed.lines ?? []).join("\n") };
 }
 
 /** Local GGUF server engine: a missing/unreadable GGUF returns `{ engine, skipped: true, text: "" }`. */
 const serverEngine = ({ engine, modelEnvKey, mmprojEnvKey, extraArgs = [], readyTimeoutMs }) => async (page, options = {}) => {
-  const model = process.env[modelEnvKey] ?? "";
-  const mmproj = process.env[mmprojEnvKey] ?? "";
+  const model = resolveModelPath(process.env[modelEnvKey] ?? "");
+  const mmproj = resolveModelPath(process.env[mmprojEnvKey] ?? "");
   if (!model || !existsSync(model)) return { engine, skipped: true, text: "" };
   return withLlamaServer(
     {
-      command: options.llamaBin ?? "llama-server",
+      command: options.llamaBin ?? resolveLlamaServerBin(),
       args: llamaArgs({ model, mmproj, port: options.port ?? 8_123, threads: options.threads, extraArgs }),
       port: options.port ?? 8_123,
       readyTimeoutMs,
@@ -218,11 +246,77 @@ const modalServerEngine = ({ engine, modelEnvKey }) => async (page, options = {}
   return { engine, text };
 };
 
-/** Patram 1.5 is an optional adapter: without one it is `skipped` (NEVER `abstained: true`). */
+/** GGUF cold loads on CPU are slow; every local GGUF server gets the generous ready timeout. */
+const GGUF_READY_TIMEOUT_MS = 120_000;
+
+/**
+ * IndicOCR (Bodhan AI / AI4Bharat): local GGUF via one-at-a-time llama-server when
+ * `INDIC_OCR_GGUF_MODEL` (+ `INDIC_OCR_MMPROJ`) is present, else the OpenAI-compatible
+ * `INDIC_OCR_URL` endpoint, else `skipped` (unconfigured is NEVER `abstained`).
+ */
+export async function runIndicOcr(page, options = {}) {
+  const model = resolveModelPath(process.env.INDIC_OCR_GGUF_MODEL ?? "");
+  if (model && existsSync(model)) {
+    const mmproj = resolveModelPath(process.env.INDIC_OCR_MMPROJ ?? "");
+    return withLlamaServer(
+      {
+        command: options.llamaBin ?? resolveLlamaServerBin(),
+        args: llamaArgs({ model, mmproj, port: options.port ?? 8_123, threads: options.threads }),
+        port: options.port ?? 8_123,
+        readyTimeoutMs: GGUF_READY_TIMEOUT_MS,
+        onStderr: options.onStderr
+      },
+      async ({ baseUrl }) => ({ engine: "indic-ocr", text: await llamaOcrRequest({ baseUrl, imagePath: page.imagePath ?? page.path, prompt: options.prompt }) })
+    );
+  }
+  if (process.env.INDIC_OCR_URL) {
+    const text = await modalOcrRequest({
+      imagePath: page.imagePath ?? page.path,
+      prompt: options.prompt,
+      model: process.env.INDIC_OCR_MODEL ?? "",
+      baseUrl: process.env.INDIC_OCR_URL
+    });
+    return { engine: "indic-ocr", text };
+  }
+  return { engine: "indic-ocr", skipped: true, text: "" };
+}
+
+/** Patram reply marker: the model explicitly abstains instead of guessing (Referee reason code). */
+const PATRAM_ABSTAIN_MARKER = "[ABSTAINED]";
+
+const patramResult = (text) => {
+  if (typeof text !== "string" || text.trim().length === 0) return { engine: "patram", skipped: true, text: "" };
+  if (text.includes(PATRAM_ABSTAIN_MARKER)) return { engine: "patram", abstained: true, text: "" };
+  return { engine: "patram", text };
+};
+
+/**
+ * Patram 1.5 is optional: an injected `adapter`, a local `PATRAM_GGUF_MODEL` (+ `PATRAM_MMPROJ`)
+ * llama-server, or the `PATRAM_OCR_URL` HTTP endpoint. Unconfigured it is `skipped` (NEVER
+ * `abstained: true`); a `[ABSTAINED]` reply becomes `abstained: true` for the Referee.
+ */
 export async function runPatramOptional(page, { adapter } = {}) {
-  if (typeof adapter !== "function") return { engine: "patram", skipped: true, text: "" };
-  const text = await adapter(page);
-  return typeof text === "string" && text.trim().length > 0 ? { engine: "patram", text } : { engine: "patram", skipped: true, text: "" };
+  const imagePath = page.imagePath ?? page.path;
+  if (typeof adapter === "function") return patramResult(await adapter(page));
+  const model = resolveModelPath(process.env.PATRAM_GGUF_MODEL ?? "");
+  if (model && existsSync(model)) {
+    const mmproj = resolveModelPath(process.env.PATRAM_MMPROJ ?? "");
+    return withLlamaServer(
+      {
+        command: resolveLlamaServerBin(),
+        args: llamaArgs({ model, mmproj, port: 8_123 }),
+        port: 8_123,
+        readyTimeoutMs: GGUF_READY_TIMEOUT_MS
+      },
+      async ({ baseUrl }) => patramResult(await llamaOcrRequest({ baseUrl, imagePath }))
+    );
+  }
+  if (process.env.PATRAM_OCR_URL) {
+    return patramResult(
+      await modalOcrRequest({ imagePath, prompt: undefined, model: process.env.PATRAM_MODEL ?? "", baseUrl: process.env.PATRAM_OCR_URL })
+    );
+  }
+  return { engine: "patram", skipped: true, text: "" };
 }
 
 /**
@@ -259,6 +353,9 @@ export function createMockEngines({ fixture = MOCK_FIXTURE } = {}) {
     async runSuryaOcr(page) {
       return result("surya", page);
     },
+    async runIndicOcr(page) {
+      return result("indic-ocr", page);
+    },
     async runChitrapathakOcr(page) {
       return result("chitrapathak", page);
     },
@@ -286,19 +383,20 @@ export function createEngines({
     return {
       name,
       runIndraOcr: (page) => runIndraOcr(page, options),
-      runSuryaOcr: server({ engine: "surya", modelEnvKey: "SURYA_GGUF_MODEL", mmprojEnvKey: "SURYA_MMPROJ", readyTimeoutMs: 60_000 }),
+      runSuryaOcr: server({ engine: "surya", modelEnvKey: "SURYA_GGUF_MODEL", mmprojEnvKey: "SURYA_MMPROJ", readyTimeoutMs: GGUF_READY_TIMEOUT_MS }),
+      runIndicOcr: (page) => runIndicOcr(page, options),
       runChitrapathakOcr: server({
         engine: "chitrapathak",
         modelEnvKey: "CHITRAPATHAK_GGUF_MODEL",
         mmprojEnvKey: "CHITRAPATHAK_MMPROJ",
-        readyTimeoutMs: 60_000
+        readyTimeoutMs: GGUF_READY_TIMEOUT_MS
       }),
       runChandraReferee: server({
         engine: "chandra",
         modelEnvKey: "CHANDRA_GGUF_MODEL",
         mmprojEnvKey: "CHANDRA_MMPROJ",
         extraArgs: ["--temp", "0"],
-        readyTimeoutMs: 90_000
+        readyTimeoutMs: GGUF_READY_TIMEOUT_MS
       }),
       runPatramOptional: (page) => runPatramOptional(page, options)
     };
@@ -307,15 +405,17 @@ export function createEngines({
 }
 
 /**
- * Run the sequential engine sweep for one page. The Chandra referee only runs when the first three
- * engines disagree (max pairwise grapheme distance over the hard-case threshold).
+ * Run the sequential engine sweep for one page: indra -> surya -> indic-ocr -> chitrapathak, then
+ * the optional patram voter. The Chandra referee only runs when those engines disagree (max pairwise
+ * grapheme distance over the hard-case threshold).
  */
 export async function runEnginesForPage(engines, page, { refereeThreshold = 0.15 } = {}) {
   const indra = await engines.runIndraOcr(page);
   const surya = await engines.runSuryaOcr(page);
+  const indicOcr = await engines.runIndicOcr(page);
   const chitrapathak = await engines.runChitrapathakOcr(page);
   const patram = await engines.runPatramOptional(page);
-  const base = [indra, surya, chitrapathak];
+  const base = [indra, surya, indicOcr, chitrapathak];
   const { graphemeDistanceRatio } = await import("./devanagari.mjs");
   const texts = base.map((result) => result.text ?? "");
   let worst = 0;

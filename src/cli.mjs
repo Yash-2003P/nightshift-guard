@@ -188,15 +188,41 @@ export async function cmdShift({ runsDir = "runs", flags } = {}) {
   logger.info(`shift finished: ${datasetPages.length} pages`);
 }
 
-/** One sequential batch over the pages (no queue, no lock), through the resumable page workflow. */
+/**
+ * One sequential batch over the pages (no queue, no lock), through the resumable page workflow.
+ * A failing page never kills the batch: the error is logged and collected, and a JSON summary
+ * (`pages`, `sft`, `dpo`, `hardCases`, `errors`) always reaches stdout so live runs are never silent.
+ */
 export async function cmdRunBatch({ runsDir = "runs", flags } = {}) {
   const context = shiftContext({ runsDir, flags });
-  for (const page of pagesForRun(flags)) {
-    await processPage({ page, runsDir, flags, context, datasetPages: context.datasetPages, logger: context.logger });
+  const pages = pagesForRun(flags);
+  const errors = [];
+  for (const [index, page] of pages.entries()) {
+    console.log(`batch: page ${index + 1}/${pages.length} ${page.pageHash}`);
+    try {
+      await processPage({ page, runsDir, flags, context, datasetPages: context.datasetPages, logger: context.logger });
+    } catch (error) {
+      const message = String(error?.message ?? error);
+      errors.push({ pageHash: page.pageHash, error: message });
+      context.logger.error("batch page failed", { pageHash: page.pageHash, error: message });
+      console.error(`batch: page ${page.pageHash} failed: ${message}`);
+    }
   }
-  buildDataset({ pages: context.datasetPages, outDir: join(runsDir, "dataset") });
+  const built = buildDataset({ pages: context.datasetPages, outDir: join(runsDir, "dataset") });
   writeMorningReport({ runsDir, memory: context.memory });
-  context.logger.info(`run-batch finished: ${context.datasetPages.length} pages`);
+  const summary = {
+    pages: pages.length,
+    succeeded: context.datasetPages.length,
+    failed: errors.length,
+    sft: context.datasetPages.reduce((sum, entry) => sum + entry.lines.length, 0),
+    dpo: context.datasetPages.reduce((sum, entry) => sum + entry.lines.filter((line) => line.rejectedText).length, 0),
+    hardCases: context.datasetPages.filter((entry) => entry.hardCase).length,
+    splits: built.counts,
+    errors
+  };
+  console.log(`run-batch summary: ${JSON.stringify(summary)}`);
+  context.logger.info(`run-batch finished: ${context.datasetPages.length}/${pages.length} pages`);
+  if (errors.length > 0) process.exitCode = 1;
 }
 
 /** Pull-the-Plug proof: hang a child mid-superstep, SIGKILL it, resume, prove zero repeats. */

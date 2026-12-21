@@ -5,7 +5,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { resolvePythonBin } from "./engines.mjs";
+import { resolveLlamaServerBin, resolvePythonBin } from "./engines.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, "..");
@@ -18,6 +18,14 @@ const REQUIRED_FILES = [
   "golden/sample-golden.json"
 ];
 const PYTHON_SOURCES = ["scripts/preprocess.py", "scripts/kaggle_batch_ocr.py", "scripts/modal_ocr.py", "scripts/modal_patram.py"];
+
+/** Default repo-relative GGUF weights the live engines look for (override via the .env keys). */
+const GGUF_MODELS = [
+  ["models.surya", "SURYA_GGUF_MODEL", "models/surya-2.5/surya-2.5-Q8_0.gguf"],
+  ["models.indicOcr", "INDIC_OCR_GGUF_MODEL", "models/indic-ocr/IndicBlockOCR-Q8_0.gguf"],
+  ["models.chitrapathak", "CHITRAPATHAK_GGUF_MODEL", "models/chitrapathak-2/Chitrapathak-2.Q5_K_M.gguf"],
+  ["models.chandra", "CHANDRA_GGUF_MODEL", "models/chandra-2/chandra-ocr-2.Q4_K_M.gguf"]
+];
 
 /** Run every deterministic check and return `{ ok, checks }`; no engine is started. */
 export function runDoctor() {
@@ -48,7 +56,20 @@ export function runDoctor() {
     compile.status === 0 ? `${pythonBin} compiled ${PYTHON_SOURCES.length} workers` : String(compile.stderr || compile.error || compile.status).trim()
   );
 
-  return { ok: checks.every((check) => check.ok), checks };
+  // Environment status reports: they describe what is configured and never fail the preflight,
+  // because a keyless/mock checkout legitimately has none of these.
+  const status = (name, ok, detail) => checks.push({ name, ok: Boolean(ok), detail: String(detail ?? ""), informational: true });
+  const llamaBin = resolveLlamaServerBin();
+  status("llamaServer", llamaBin !== "llama-server" || existsSync(llamaBin), existsSync(llamaBin) ? llamaBin : "not found; falls back to PATH");
+  for (const [name, envKey, defaultRelative] of GGUF_MODELS) {
+    const configured = process.env[envKey] ?? "";
+    const modelPath = configured || join(ROOT, defaultRelative);
+    status(name, existsSync(modelPath), configured ? `${envKey}=${configured}` : `default ${defaultRelative}`);
+  }
+  status("nimConfigured", Boolean(process.env.NVIDIA_NIM_API_KEY), process.env.NVIDIA_NIM_API_KEY ? "true" : "false");
+
+  const blocking = checks.filter((check) => !check.informational);
+  return { ok: blocking.every((check) => check.ok), checks };
 }
 
 /** Print the doctor result and return its process exit code. */

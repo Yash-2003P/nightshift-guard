@@ -106,7 +106,7 @@ export function pageTools(runsDir, { hangProbe = false, engines, policy = {}, me
       execute: async ({ pageHash }) => {
         record("probe", { pageHash });
         if (hangProbe) await new Promise(() => {});
-        return { pageHash, engines: ["indra", "surya", "chitrapathak"], inkConservation: 1, ...(doctorSummary ? { doctorSummary } : {}) };
+        return { pageHash, engines: ["indra", "surya", "indic-ocr", "chitrapathak"], inkConservation: 1, ...(doctorSummary ? { doctorSummary } : {}) };
       }
     }),
     tool({

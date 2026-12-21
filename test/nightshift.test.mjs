@@ -6,7 +6,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,7 +24,7 @@ import {
   graphemeDistanceRatio,
   graphemeEditDistance
 } from "../src/devanagari.mjs";
-import { createMockEngines, runEnginesForPage } from "../src/engines.mjs";
+import { MOCK_FIXTURE, createMockEngines, runEnginesForPage, runIndicOcr, runIndraOcr, runPatramOptional } from "../src/engines.mjs";
 import { runHealWorkflow } from "../src/heal-workflow.mjs";
 import { auditLegacyFont, expandMatraBbox, intakePage, pageHash } from "../src/intake.mjs";
 import { createLogger } from "../src/logger.mjs";
@@ -155,20 +155,86 @@ test("intake: hash, duplicate skip, matra padding, legacy-font audit", () => {
   clean(dir);
 });
 
-test("mock engines: patram is skipped (never abstained), chandra skipped, one mild disagreement line", async () => {
+test("mock engines: indic-ocr agrees, patram is skipped (never abstained), chandra skipped, one mild disagreement line", async () => {
   const engines = createMockEngines();
   const { results, disagreement } = await runEnginesForPage(engines, { pageHash: "mock-page" });
-  assert.equal(results.length, 4); // chandra not run: the mild disagreement is below the 0.15 threshold
+  assert.equal(results.length, 5); // indra, surya, indic-ocr, chitrapathak, patram; chandra not run: the mild disagreement is below the 0.15 threshold
   const patram = results.find((result) => result.engine === "patram");
   assert.equal(patram.skipped, true);
   assert.equal(patram.abstained, undefined);
   const indra = results.find((result) => result.engine === "indra");
   const surya = results.find((result) => result.engine === "surya");
+  const indicOcr = results.find((result) => result.engine === "indic-ocr");
   const chitrapathak = results.find((result) => result.engine === "chitrapathak");
   assert.equal(indra.text, surya.text);
+  assert.equal(indicOcr.text, indra.text);
   assert.notEqual(indra.text, chitrapathak.text);
   assert.ok(disagreement > 0.05 && disagreement <= 0.15);
   assert.ok(chitrapathak.lines.some((line) => line.includes("टिप्पणियों।")));
+});
+
+test("indic-ocr: unconfigured is skipped (never abstained), mock text agrees with the pool", async () => {
+  const savedGguf = process.env.INDIC_OCR_GGUF_MODEL;
+  const savedUrl = process.env.INDIC_OCR_URL;
+  delete process.env.INDIC_OCR_GGUF_MODEL;
+  delete process.env.INDIC_OCR_URL;
+  try {
+    const skipped = await runIndicOcr({ imagePath: "" });
+    assert.equal(skipped.engine, "indic-ocr");
+    assert.equal(skipped.skipped, true);
+    assert.equal(skipped.abstained, undefined);
+    assert.equal(skipped.text, "");
+  } finally {
+    if (savedGguf !== undefined) process.env.INDIC_OCR_GGUF_MODEL = savedGguf;
+    if (savedUrl !== undefined) process.env.INDIC_OCR_URL = savedUrl;
+  }
+  const mock = await createMockEngines().runIndicOcr({});
+  assert.equal(mock.engine, "indic-ocr");
+  assert.equal(mock.text, MOCK_FIXTURE);
+});
+
+test("patram: an [ABSTAINED] reply abstains, plain text scores, unconfigured stays skipped", async () => {
+  const abstained = await runPatramOptional({ imagePath: "" }, { adapter: async () => "[ABSTAINED] परीक्षण पाठ" });
+  assert.equal(abstained.engine, "patram");
+  assert.equal(abstained.abstained, true);
+  assert.equal(abstained.text, "");
+  const normal = await runPatramOptional({ imagePath: "" }, { adapter: async () => "परीक्षण पाठ" });
+  assert.equal(normal.text, "परीक्षण पाठ");
+  assert.equal(normal.abstained, undefined);
+  assert.equal(normal.skipped, undefined);
+  const savedGguf = process.env.PATRAM_GGUF_MODEL;
+  const savedUrl = process.env.PATRAM_OCR_URL;
+  delete process.env.PATRAM_GGUF_MODEL;
+  delete process.env.PATRAM_OCR_URL;
+  try {
+    const skipped = await runPatramOptional({ imagePath: "" });
+    assert.equal(skipped.engine, "patram");
+    assert.equal(skipped.skipped, true);
+    assert.equal(skipped.abstained, undefined);
+  } finally {
+    if (savedGguf !== undefined) process.env.PATRAM_GGUF_MODEL = savedGguf;
+    if (savedUrl !== undefined) process.env.PATRAM_OCR_URL = savedUrl;
+  }
+});
+
+test("indra: runIndraOcr falls back to joined lines when the runner omits text", async () => {
+  const dir = tempRuns();
+  const fakePython = join(dir, "fake-indra-python");
+  writeFileSync(fakePython, "#!/bin/sh\nprintf '%s\\n' '{\"blocks\":[],\"lines\":[\"पंक्ति एक\",\"पंक्ति दो\"],\"legacy_font_suspect\":false}'\n");
+  chmodSync(fakePython, 0o755);
+  const saved = process.env.INDRA_PYTHON;
+  process.env.INDRA_PYTHON = fakePython;
+  try {
+    const result = await runIndraOcr({ imagePath: join(dir, "page.png") });
+    assert.equal(result.engine, "indra");
+    assert.equal(result.text, "पंक्ति एक\nपंक्ति दो");
+    assert.deepEqual(result.lines, ["पंक्ति एक", "पंक्ति दो"]);
+    assert.equal(result.legacy_font_suspect, false);
+  } finally {
+    if (saved === undefined) delete process.env.INDRA_PYTHON;
+    else process.env.INDRA_PYTHON = saved;
+    clean(dir);
+  }
 });
 
 test("model factory: echo without a key, NIM with one", () => {
